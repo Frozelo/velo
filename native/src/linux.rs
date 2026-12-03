@@ -61,18 +61,39 @@ fn denied(target: Option<u64>, current: Option<u64>) -> Option<&'static str> {
 }
 
 pub fn copy_text(text: &str) -> Result<()> {
-    let mut copy = Command::new("wl-copy")
-        .arg("--")
-        .stdin(Stdio::piped())
-        .spawn()?;
-    copy.stdin
-        .take()
-        .context("Clipboard stdin")?
-        .write_all(text.as_bytes())?;
-    if !copy.wait()?.success() {
-        bail!("Clipboard copy failed")
+    let mut last_err = String::from("Clipboard copy failed");
+    for attempt in 0..3 {
+        let mut copy = match Command::new("wl-copy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                last_err = format!("Failed to spawn wl-copy: {err}");
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
+                }
+                continue;
+            }
+        };
+        if let Some(mut stdin) = copy.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        match copy.wait() {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => {
+                last_err = format!("Clipboard copy failed (status {status})");
+            }
+            Err(err) => {
+                last_err = format!("Clipboard wait failed: {err}");
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
+        }
     }
-    Ok(())
+    bail!("{last_err}")
 }
 
 pub fn paste(text: &str, target: &Option<Value>, cancelled: &AtomicBool) -> Result<Delivery> {
@@ -99,7 +120,16 @@ pub fn paste(text: &str, target: &Option<Value>, cancelled: &AtomicBool) -> Resu
             .unwrap_or("")
             .to_lowercase()
             .as_str(),
-        "kitty" | "alacritty" | "com.mitchellh.ghostty" | "org.gnome.terminal"
+        "kitty"
+            | "alacritty"
+            | "com.mitchellh.ghostty"
+            | "org.gnome.terminal"
+            | "foot"
+            | "wezterm"
+            | "org.wezfurlong.wezterm"
+            | "konsole"
+            | "org.kde.konsole"
+            | "rio"
     );
     let mut keys = AttributeSet::<KeyCode>::new();
     keys.insert(KeyCode::KEY_LEFTCTRL);
@@ -138,6 +168,7 @@ pub fn paste(text: &str, target: &Option<Value>, cancelled: &AtomicBool) -> Resu
             .map(|k| InputEvent::new(EventType::KEY.0, k.code(), 0)),
     );
     keyboard.emit(&events)?;
+    std::thread::sleep(Duration::from_millis(50));
     delivery.pasted = true;
     delivery.reason = "keys_sent";
     Ok(delivery)

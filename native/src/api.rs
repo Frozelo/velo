@@ -200,6 +200,8 @@ impl Api {
                 let mut status = None;
                 let mut delay = Duration::from_millis(500 * attempt as u64);
                 let mut server_delay_too_long = false;
+                let mut reason: Option<String> = None;
+                let mut in_flight_budget = false;
                 let (error_kind, retryable, fallback, uncertain) = match response {
                     Ok(response) => {
                         let code = response.status().as_u16();
@@ -254,9 +256,11 @@ impl Api {
                                 }
                             }
                         } else {
+                            let mut has_retry_after = false;
                             if let Some(value) =
                                 response.headers().get(reqwest::header::RETRY_AFTER)
                             {
+                                has_retry_after = true;
                                 if let Some(seconds) =
                                     value.to_str().ok().and_then(|s| s.parse::<u64>().ok())
                                 {
@@ -267,9 +271,26 @@ impl Api {
                                     server_delay_too_long = true;
                                 }
                             }
+                            if code == 402
+                                && let Ok(data) = response.json::<Value>()
+                                && let Some(candidate) =
+                                    data["error"]["metadata"]["reason"].as_str()
+                                && candidate.len() <= 64
+                                && candidate
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                            {
+                                reason = Some(candidate.to_string());
+                            }
+                            in_flight_budget = code == 402
+                                && (reason.as_deref() == Some("in_flight_budget_exhausted")
+                                    || has_retry_after);
+                            if in_flight_budget {
+                                delay = delay.max(Duration::from_secs(attempt as u64));
+                            }
                             (
                                 "http",
-                                retry_status(code),
+                                retry_status(code) || in_flight_budget,
                                 can_fallback && fallback_status(code),
                                 code >= 500 || code == 408,
                             )
@@ -278,14 +299,24 @@ impl Api {
                     Err(error) => (network_kind(&error), true, can_fallback, true),
                 };
                 failure = format!(
-                    "{provider}: {error_kind}{} (attempt {attempt})",
-                    status.map(|s| format!(" HTTP {s}")).unwrap_or_default()
+                    "{provider}: {error_kind}{}{} (attempt {attempt})",
+                    status.map(|s| format!(" HTTP {s}")).unwrap_or_default(),
+                    reason
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default()
                 );
-                self.attempts.push(json!({"provider":provider,"model":model,"attempt":attempt,"seconds":attempt_start.elapsed().as_secs_f64(),
-                    "http_status":status,"error_kind":error_kind,"cost_unknown":uncertain}));
+                let mut attempt_record = json!({"provider":provider,"model":model,"attempt":attempt,"seconds":attempt_start.elapsed().as_secs_f64(),
+                    "http_status":status,"error_kind":error_kind,"cost_unknown":uncertain});
+                if let Some(r) = &reason {
+                    attempt_record["reason"] = json!(r);
+                }
+                self.attempts.push(attempt_record);
                 eprintln!("Velo native API: {failure}");
                 if fallback {
-                    self.primary_retry = Some(Instant::now() + Duration::from_secs(120));
+                    if !in_flight_budget {
+                        self.primary_retry = Some(Instant::now() + Duration::from_secs(120));
+                    }
                     break;
                 }
                 if !retryable
@@ -307,7 +338,7 @@ fn retry_status(status: u16) -> bool {
 }
 
 fn fallback_status(status: u16) -> bool {
-    [403, 408, 429, 451].contains(&status) || status >= 500
+    [402, 403, 408, 429, 451].contains(&status) || status >= 500
 }
 #[cfg(test)]
 mod tests {
@@ -660,5 +691,90 @@ mod tests {
         );
         assert_eq!(server.join().unwrap(), 3);
         assert_eq!(api.attempts.len(), 3);
+    }
+
+    #[test]
+    fn in_flight_402_falls_back_without_cooldown_and_retries_without_backup() {
+        use std::{
+            io::{BufRead, Read, Write},
+            net::TcpListener,
+            sync::atomic::AtomicBool,
+            thread,
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let responses = [
+                (
+                    402,
+                    "Retry-After: 1\r\n",
+                    r#"{"error":{"code":402,"metadata":{"reason":"in_flight_budget_exhausted"}}}"#,
+                ),
+                (200, "", r#"{"text":"backup ok","usage":{}}"#),
+                (
+                    402,
+                    "Retry-After: 0\r\n",
+                    r#"{"error":{"code":402,"metadata":{"reason":"in_flight_budget_exhausted"}}}"#,
+                ),
+                (200, "", r#"{"text":"retried ok","usage":{}}"#),
+            ];
+            for (code, extra_hdr, body) in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("content-length:") {
+                        length = line
+                            .split(':')
+                            .nth(1)
+                            .unwrap()
+                            .trim()
+                            .parse::<usize>()
+                            .unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut api = super::Api {
+            client: reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+            keys: ["primary".into(), "backup".into()],
+            bases: [format!("{base}/primary"), format!("{base}/backup")],
+            mode: crate::settings::Provider::Auto,
+            primary_retry: None,
+            attempts: Vec::new(),
+        };
+        let cancel = AtomicBool::new(false);
+        let first = api.transcribe(b"wav", &cancel).unwrap();
+        assert_eq!(first.provider, "plusvibe");
+        assert_eq!(first.text, "backup ok");
+        assert!(api.primary_retry.is_none());
+        assert_eq!(api.attempts[0]["reason"], "in_flight_budget_exhausted");
+
+        // Forced OpenRouter mode retries transient 402 in_flight_budget_exhausted.
+        api.set_provider(crate::settings::Provider::OpenRouter);
+        let second = api.transcribe(b"wav", &cancel).unwrap();
+        assert_eq!(second.provider, "openrouter");
+        assert_eq!(second.text, "retried ok");
+        assert_eq!(api.attempts.len(), 2);
+        server.join().unwrap();
     }
 }
