@@ -12,5 +12,11 @@ def publish(phase, session=None):
 
 
 def start():
-    subprocess.Popen([sys.executable, str(Path(__file__).with_name('status_ui.py'))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).with_name('status_ui.py'))],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=voice.wayland_env(),
+        start_new_session=True,
+    )
 

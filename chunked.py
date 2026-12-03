@@ -39,7 +39,20 @@ def send_chunk(pcm, api_key, directory, number, skip_silence=False):
     return sessions.transcribe(Path(directory), pcm, number, api_key, skip_silence=skip_silence)
 
 
+def _another_recording_active():
+    pidfile = voice.STATE / 'recording.pid'
+    try:
+        pid = int(pidfile.read_text().strip())
+    except (OSError, ValueError):
+        return False
+    if pid == os.getpid():
+        return False
+    return Path(f'/proc/{pid}').exists()
+
+
 def _safe_ui_publish(phase, session_name=None):
+    if phase != 'recording' and _another_recording_active():
+        return
     try:
         status_ui.publish(phase, session_name)
     except OSError as exc:
@@ -68,20 +81,36 @@ def main():
     insert = '--insert' in sys.argv[1:]
     if insert:
         voice.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_stack = contextlib.ExitStack()
+        released = False
+
+        def release_recording():
+            nonlocal released
+            if released:
+                return
+            released = True
+            pidfile = voice.STATE / 'recording.pid'
+            try:
+                if pidfile.exists() and pidfile.read_text().strip() == str(os.getpid()):
+                    pidfile.unlink(missing_ok=True)
+            except OSError:
+                pass
+            lock_stack.close()
+
         try:
-            with sessions.lock(voice.STATE):
-                (voice.STATE / 'recording.pid').write_text(str(os.getpid()))
-                try:
-                    return run(insert)
-                finally:
-                    (voice.STATE / 'recording.pid').unlink(missing_ok=True)
+            lock_stack.enter_context(sessions.lock(voice.STATE, 'recording.lock'))
         except RuntimeError:
-            voice.notify('Предыдущая диктовка ещё обрабатывается.')
+            voice.notify('Предыдущая запись ещё идёт.')
             return 1
+        try:
+            (voice.STATE / 'recording.pid').write_text(str(os.getpid()))
+            return run(insert, on_recording_stopped=release_recording)
+        finally:
+            release_recording()
     return run(insert)
 
 
-def run(insert):
+def run(insert, on_recording_stopped=None):
     stopped_at = None
     cancelled = False
     process = None
@@ -184,6 +213,8 @@ def run(insert):
                     chunk_meta.append((len(pcm), segmenter_mod.rms(pcm)))
                     futures.append(pool.submit(send_chunk, pcm, api_key, tmp, len(futures), True))
             process.wait()
+            if on_recording_stopped is not None:
+                on_recording_stopped()
             os.fsync(journal.fileno())
             sessions.status(session, 'processing')
             if insert:
@@ -274,16 +305,18 @@ def run(insert):
                     print(f'Не удалось сохранить статистику: {exc}', file=sys.stderr)
             check_cancel()
             if insert:
-                subprocess.run(['wl-copy', '--', text], check=True)
-                current = voice.focused_window()
-                if window and current and window.get('id') == current.get('id'):
-                    try:
-                        voice.paste(current)
-                        voice.notify('Команда вставки отправлена.')
-                    except (OSError, ImportError):
-                        voice.notify('Не удалось вставить текст; он в буфере обмена.')
-                else:
-                    voice.notify('Фокус изменился: текст сохранён в буфер обмена.')
+                with sessions.lock(voice.STATE, 'delivery.lock', blocking=True):
+                    check_cancel()
+                    voice.copy_to_clipboard(text)
+                    current = voice.focused_window()
+                    if window and current and window.get('id') == current.get('id'):
+                        try:
+                            voice.paste(current)
+                            voice.notify('Команда вставки отправлена.')
+                        except (OSError, ImportError):
+                            voice.notify('Не удалось вставить текст; он в буфере обмена.')
+                    else:
+                        voice.notify('Фокус изменился: текст сохранён в буфер обмена.')
             else:
                 print(f'Готово за {elapsed:.2f} с после остановки; частей: {len(futures)}.\n{text}', flush=True)
                 print('Текст только показан в терминале, в активное окно не вставлен.')

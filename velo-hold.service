@@ -1,6 +1,7 @@
 [Unit]
 Description=Velo push-to-talk keyboard listener
-After=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service
+Wants=pipewire.service
 
 [Service]
 ExecStart=/usr/bin/python3 /home/ivan/Projects/voice-dictation/hold.py

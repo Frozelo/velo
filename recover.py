@@ -92,7 +92,7 @@ def main():
             target = path / 'raw.json'
         if not target.exists():
             raise ValueError('Готового текста нет; сначала выполни retry')
-        subprocess.run(['wl-copy', '--', json.loads(target.read_text())['text']], check=True)
+        voice.copy_to_clipboard(json.loads(target.read_text())['text'])
         print('Текст скопирован в буфер обмена')
 
 

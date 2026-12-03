@@ -211,7 +211,7 @@ class RecoveryTests(unittest.TestCase):
              patch.object(voice, 'focused_window', return_value=None), \
              patch.object(chunked.status_ui, 'start'), \
              patch.object(chunked.subprocess, 'Popen', return_value=process), \
-             patch.object(chunked.subprocess, 'run', side_effect=copy_side_effect) as copy_call, \
+             patch.object(voice, 'copy_to_clipboard', side_effect=copy_side_effect) as copy_call, \
              patch.dict(os.environ, {'VELO_POLISH': '0'}), \
              patch.object(voice, 'transcribe', **transcribe_kwargs) as api:
             rc = chunked.run(insert)

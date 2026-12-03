@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,19 +18,160 @@ import providers
 
 STATE = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) / f'voice-dictation-{os.getuid()}'
 MODEL = os.environ.get('VOICE_MODEL', 'openai/whisper-large-v3-turbo')
+TERMINAL_APP_IDS = (
+    'kitty',
+    'alacritty',
+    'org.gnome.terminal',
+    'com.mitchellh.ghostty',
+    'foot',
+    'wezterm',
+    'org.wezfurlong.wezterm',
+    'konsole',
+    'org.kde.konsole',
+    'rio',
+)
+
 
 def notify(message):
     print(f'Velo: {message}', file=sys.stderr, flush=True)
 
-def focused_window():
+
+def _is_socket(path):
     try:
-        return json.loads(subprocess.check_output(['niri', 'msg', '-j', 'focused-window'], text=True, stderr=subprocess.DEVNULL))
-    except (OSError, subprocess.CalledProcessError, ValueError):
-        return None
+        return stat.S_ISSOCK(Path(path).stat().st_mode)
+    except OSError:
+        return False
+
+
+def _wayland_socket_valid(display, runtime_dir):
+    if not display:
+        return False
+    candidate = Path(display) if os.path.isabs(display) else Path(runtime_dir) / display
+    return _is_socket(candidate)
+
+
+def _systemd_user_env():
+    try:
+        out = subprocess.check_output(
+            ['systemctl', '--user', 'show-environment'],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return {}
+    result = {}
+    for line in out.splitlines():
+        if '=' in line:
+            k, v = line.split('=', 1)
+            result[k] = v
+    return result
+
+
+def wayland_env(refresh=False):
+    """Return environment with valid WAYLAND_DISPLAY and NIRI_SOCKET even if service started pre-session."""
+    env = dict(os.environ)
+    runtime_dir = env.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    env.setdefault('XDG_RUNTIME_DIR', runtime_dir)
+    wayland_ok = not refresh and _wayland_socket_valid(env.get('WAYLAND_DISPLAY'), runtime_dir)
+    niri_ok = not refresh and bool(env.get('NIRI_SOCKET')) and _is_socket(env.get('NIRI_SOCKET'))
+    if not wayland_ok or not niri_ok:
+        sys_env = _systemd_user_env()
+        for var in ('DISPLAY', 'XDG_CURRENT_DESKTOP', 'XDG_SESSION_TYPE'):
+            if sys_env.get(var) and (refresh or not env.get(var)):
+                env[var] = sys_env[var]
+        if not wayland_ok and _wayland_socket_valid(sys_env.get('WAYLAND_DISPLAY'), runtime_dir):
+            env['WAYLAND_DISPLAY'] = sys_env['WAYLAND_DISPLAY']
+            wayland_ok = True
+        if not niri_ok and sys_env.get('NIRI_SOCKET') and _is_socket(sys_env['NIRI_SOCKET']):
+            env['NIRI_SOCKET'] = sys_env['NIRI_SOCKET']
+            niri_ok = True
+    runtime = Path(runtime_dir)
+    if not wayland_ok and runtime.is_dir():
+        candidates = [
+            p for p in runtime.glob('wayland-*')
+            if not p.name.endswith('.lock') and _is_socket(p)
+        ]
+        if candidates:
+            candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            env['WAYLAND_DISPLAY'] = candidates[0].name
+            wayland_ok = True
+    if not niri_ok and runtime.is_dir():
+        candidates = [p for p in runtime.glob('niri.*.sock') if _is_socket(p)]
+        if candidates:
+            candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            env['NIRI_SOCKET'] = str(candidates[0])
+            niri_ok = True
+    for var in ('WAYLAND_DISPLAY', 'NIRI_SOCKET', 'DISPLAY', 'XDG_CURRENT_DESKTOP', 'XDG_SESSION_TYPE'):
+        if env.get(var):
+            os.environ[var] = env[var]
+    return env
+
+
+def copy_to_clipboard(text, attempts=3):
+    """Copy text to Wayland clipboard via stdin without blocking on wl-copy's daemon or leaking text in errors."""
+    payload = text.encode('utf-8')
+    last_error = 'unknown error'
+    for attempt in range(attempts):
+        env = wayland_env(refresh=attempt > 0)
+        try:
+            with tempfile.TemporaryFile() as err_file:
+                proc = subprocess.Popen(
+                    ['wl-copy'],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_file,
+                    env=env,
+                )
+                try:
+                    proc.stdin.write(payload)
+                except BrokenPipeError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                try:
+                    rc = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    last_error = 'timeout waiting for wl-copy'
+                    rc = -1
+                if rc == 0:
+                    return
+                err_file.seek(0)
+                stderr_text = err_file.read(256).decode('utf-8', 'replace').strip()
+                last_error = f'exit {rc}' + (f': {stderr_text}' if stderr_text else '')
+        except OSError as exc:
+            last_error = str(exc)
+        if attempt + 1 < attempts:
+            time.sleep(0.15 * (attempt + 1))
+    raise RuntimeError(f'wl-copy не смог обновить буфер обмена ({last_error})')
+
+
+def focused_window():
+    for refresh in (False, True):
+        try:
+            return json.loads(
+                subprocess.check_output(
+                    ['niri', 'msg', '-j', 'focused-window'],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    env=wayland_env(refresh=refresh),
+                    timeout=3,
+                )
+            )
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
+            if refresh:
+                return None
+    return None
+
 
 def paste(window):
     from evdev import UInput, ecodes as e
-    terminal = (window.get('app_id') or '').lower() in ('kitty', 'alacritty', 'org.gnome.terminal', 'com.mitchellh.ghostty')
+    terminal = (window.get('app_id') or '').lower() in TERMINAL_APP_IDS
     keys = [e.KEY_LEFTCTRL] + ([e.KEY_LEFTSHIFT] if terminal else []) + [e.KEY_V]
     with UInput({e.EV_KEY: keys}, name='Velo paste') as device:
         time.sleep(0.15)
@@ -39,6 +181,8 @@ def paste(window):
         for code in reversed(keys):
             device.write(e.EV_KEY, code, 0)
             device.syn()
+        # Allow compositor/libinput to process release before destroying uinput device.
+        time.sleep(0.05)
 
 def key():
     # A non-empty sentinel allows the normal pipeline when only PlusVibe is set.
@@ -109,7 +253,7 @@ def record():
             api_done = time.monotonic()
             if not text:
                 raise RuntimeError('Сервис вернул пустой текст.')
-            subprocess.run(['wl-copy', '--', text], check=True)
+            copy_to_clipboard(text)
             current = focused_window()
             outcome = 'clipboard'
             if window and current and window.get('id') == current.get('id'):
