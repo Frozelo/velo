@@ -193,12 +193,150 @@ class HoldControllerTests(unittest.TestCase):
             env_provider=lambda: {},
             clock=lambda: now[0],
             sleeper=fake_sleep,
+            double_tap_seconds=0,
         )
         ctrl.on_key(1)
         now[0] += 0.05
         ctrl.on_key(0)
         self.assertGreaterEqual(sum(sleeps), 0.14)
         self.assertEqual(proc.signals, [signal.SIGTERM])
+
+    def test_single_short_tap_stops_after_double_tap_window(self):
+        now = [10.0]
+
+        class FakeProc:
+            def __init__(self):
+                self.signals = []
+                self.rc = None
+
+            def poll(self):
+                return self.rc
+
+            def send_signal(self, sig):
+                self.signals.append(sig)
+
+        proc = FakeProc()
+        ctrl = hold.HoldController(
+            popen=lambda cmd, env=None: proc,
+            env_provider=lambda: {},
+            clock=lambda: now[0],
+            sleeper=lambda dt: None,
+            tap_max_seconds=0.35,
+            double_tap_seconds=0.30,
+        )
+        ctrl.on_key(1)
+        now[0] += 0.08
+        ctrl.on_key(0)
+        self.assertEqual(ctrl.state, 'pending_double')
+        self.assertEqual(proc.signals, [])
+        self.assertAlmostEqual(ctrl.next_timeout(0.5), 0.30, places=3)
+
+        now[0] += 0.20
+        ctrl.tick()
+        self.assertEqual(ctrl.state, 'pending_double')
+        self.assertEqual(proc.signals, [])
+
+        now[0] += 0.12
+        ctrl.tick()
+        self.assertEqual(ctrl.state, 'idle')
+        self.assertEqual(proc.signals, [signal.SIGTERM])
+
+    def test_double_tap_locks_hands_free_until_next_press(self):
+        now = [10.0]
+        procs = []
+
+        class FakeProc:
+            def __init__(self):
+                self.signals = []
+                self.rc = None
+
+            def poll(self):
+                return self.rc
+
+            def send_signal(self, sig):
+                self.signals.append(sig)
+
+        def fake_popen(cmd, env=None):
+            p = FakeProc()
+            procs.append(p)
+            return p
+
+        ctrl = hold.HoldController(
+            popen=fake_popen,
+            env_provider=lambda: {},
+            clock=lambda: now[0],
+            sleeper=lambda dt: None,
+            tap_max_seconds=0.35,
+            double_tap_seconds=0.30,
+        )
+        # Tap 1: down -> up
+        ctrl.on_key(1)
+        now[0] += 0.08
+        ctrl.on_key(0)
+        self.assertEqual(ctrl.state, 'pending_double')
+        # Tap 2 within window: down -> locks hands-free; up -> stays recording
+        now[0] += 0.12
+        ctrl.on_key(1)
+        self.assertEqual(ctrl.state, 'locked')
+        self.assertEqual(len(procs), 1)
+        now[0] += 0.07
+        ctrl.on_key(0)
+        self.assertEqual(ctrl.state, 'locked')
+        self.assertEqual(procs[0].signals, [])
+        # Dictating hands-free for 25 seconds...
+        now[0] += 25.0
+        ctrl.tick()
+        self.assertEqual(ctrl.state, 'locked')
+        self.assertEqual(procs[0].signals, [])
+        # Tap 3: down stops immediately; up returns to idle without starting a new recording
+        ctrl.on_key(1)
+        self.assertEqual(ctrl.state, 'wait_release')
+        self.assertEqual(procs[0].signals, [signal.SIGTERM])
+        now[0] += 0.06
+        ctrl.on_key(0)
+        self.assertEqual(ctrl.state, 'idle')
+        self.assertEqual(len(procs), 1)
+
+        # Next normal press starts a fresh recording immediately
+        now[0] += 0.15
+        ctrl.on_key(1)
+        self.assertEqual(ctrl.state, 'holding')
+        self.assertEqual(len(procs), 2)
+
+    def test_external_cancel_during_locked_mode_resets_to_idle(self):
+        now = [10.0]
+
+        class FakeProc:
+            def __init__(self):
+                self.rc = None
+                self.signals = []
+
+            def poll(self):
+                return self.rc
+
+            def send_signal(self, sig):
+                self.signals.append(sig)
+
+        proc = FakeProc()
+        ctrl = hold.HoldController(
+            popen=lambda cmd, env=None: proc,
+            env_provider=lambda: {},
+            clock=lambda: now[0],
+            sleeper=lambda dt: None,
+        )
+        ctrl.on_key(1)
+        now[0] += 0.08
+        ctrl.on_key(0)
+        now[0] += 0.10
+        ctrl.on_key(1)
+        now[0] += 0.05
+        ctrl.on_key(0)
+        self.assertEqual(ctrl.state, 'locked')
+        # Simulate user clicking Cancel on the status capsule
+        proc.rc = 1
+        ctrl.tick()
+        self.assertEqual(ctrl.state, 'idle')
+        self.assertIsNone(ctrl.child)
 
 
 class RecordingLockOverlapTests(unittest.TestCase):
