@@ -12,6 +12,7 @@ import contextlib
 import time
 import wave
 import voice
+import providers
 import polish
 import cost_stats
 import sessions
@@ -98,7 +99,9 @@ def run(insert):
         with contextlib.ExitStack() as stack:
             stack.enter_context(sessions.lock(session))
             journal = stack.enter_context((session / 'audio.pcm').open('ab', buffering=0))
-            pool = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=3))
+            # Send chunks sequentially in the background so OpenRouter never sees
+            # overlapping in-flight audio requests that trigger HTTP 402 budget limits.
+            pool = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=1))
             tmp = str(session)
             while True:
                 data = os.read(process.stdout.fileno(), 8192)
@@ -148,12 +151,16 @@ def run(insert):
             if insert and os.environ.get('VELO_POLISH', '1') != '0':
                 try:
                     status_ui.publish('editing', session.name)
-                    text, edit_seconds, edit_usage = sessions.retry(lambda: polish.polish(text, api_key), session / 'attempts-edit.jsonl')
+                    text, edit_seconds, edit_usage = sessions.retry(
+                        lambda: polish.polish(text, api_key),
+                        session / 'attempts-edit.jsonl',
+                        max_attempts=1,
+                    )
                     sessions.save_text(session, text, 'edited.json')
                     sessions.write(session / 'edit-usage.json', edit_usage)
                     edit_status = 'ok'
-                except (OSError, ValueError, KeyError, IndexError) as exc:
-                    print(f'Редактура недоступна: {exc}', file=sys.stderr)
+                except (OSError, ValueError, KeyError, IndexError, *providers.TRANSPORT_ERRORS) as exc:
+                    print(f'Редактура недоступна ({providers.format_error(exc)}): использую исходный текст.', file=sys.stderr, flush=True)
                     edit_status = 'failed'
             check_cancel()
             sessions.finish(session)

@@ -59,6 +59,31 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue((self.path / 'attempts-000000.jsonl').exists())
         self.assertFalse(sessions.account(self.path, 'disabled')['complete'])
 
+    def test_in_flight_402_retries_with_retry_after_and_regular_402_does_not(self):
+        payload = json.dumps({'error': {'code': 402, 'metadata': {'reason': 'in_flight_budget_exhausted'}}}).encode()
+        err = urllib.error.HTTPError('url', 402, 'Payment Required', {'Retry-After': '2'}, io.BytesIO(payload))
+        with patch('sessions.time.sleep') as sleep, patch.object(voice, 'transcribe', side_effect=[err, ('Распознано', {'cost': .001})]) as api:
+            self.assertEqual(sessions.transcribe(self.path, bytes(1000), 0, 'dummy')[0], 'Распознано')
+            self.assertEqual(api.call_count, 2)
+            sleep.assert_called_once_with(2.0)
+        attempts = json.loads((self.path / 'attempts-000000.jsonl').read_text().strip())
+        self.assertEqual(attempts['http_status'], 402)
+        self.assertEqual(attempts['reason'], 'in_flight_budget_exhausted')
+        plain_402 = urllib.error.HTTPError('url', 402, 'Payment Required', {}, io.BytesIO(b'{}'))
+        with patch('sessions.time.sleep') as sleep, patch.object(voice, 'transcribe', side_effect=plain_402) as api:
+            with self.assertRaises(urllib.error.HTTPError):
+                sessions.transcribe(self.path, bytes(1000), 1, 'dummy')
+            self.assertEqual(api.call_count, 1)
+            sleep.assert_not_called()
+
+    def test_long_retry_after_stops_retrying(self):
+        err = urllib.error.HTTPError('url', 429, 'Too Many Requests', {'Retry-After': '60'}, io.BytesIO(b'{}'))
+        with patch('sessions.time.sleep') as sleep, patch.object(voice, 'transcribe', side_effect=err) as api:
+            with self.assertRaises(urllib.error.HTTPError):
+                sessions.transcribe(self.path, bytes(1000), 0, 'dummy')
+            self.assertEqual(api.call_count, 1)
+            sleep.assert_not_called()
+
     def test_session_lock(self):
         with sessions.lock(self.path):
             with self.assertRaises(RuntimeError):

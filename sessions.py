@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import time
 import urllib.error
 import uuid
 from datetime import datetime, timezone
+import providers
 import voice
 
 class EmptyTranscriptError(ValueError):
@@ -68,19 +70,46 @@ def status(path, value):
     write(path / 'session.json', metadata)
 
 
-def retry(call, attempts_path):
-    for attempt in range(3):
+def retry(call, attempts_path, max_attempts=3):
+    for attempt in range(max_attempts):
         try:
             result = call()
             return result
         except Exception as exc:
-            # Store error class/status only, never a response body or API key.
+            info = providers.inspect_error(exc)
+            # Store error class/status/reason only, never a response body or API key.
+            entry = {
+                'time': time.time(),
+                'error': type(exc).__name__,
+                'error_kind': info['error_kind'],
+                'http_status': info['http_status'],
+                'cost_unknown': info['http_status'] is None or info['http_status'] >= 500 or info['http_status'] == 408,
+            }
+            if info['reason']:
+                entry['reason'] = info['reason']
             with attempts_path.open('a') as f:
-                f.write(json.dumps({'time': time.time(), 'error': type(exc).__name__, 'http_status': getattr(exc, 'code', None), 'cost_unknown': True}) + '\n')
-            transient = (isinstance(exc, urllib.error.HTTPError) and (exc.code == 429 or 500 <= exc.code < 600)) or (isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)) and not isinstance(exc, urllib.error.HTTPError))
-            if not transient or attempt == 2:
+                f.write(json.dumps(entry) + '\n')
+            if isinstance(exc, urllib.error.HTTPError):
+                transient = info['in_flight_budget'] or exc.code in (408, 429) or 500 <= exc.code < 600
+            else:
+                transient = isinstance(exc, providers.TRANSPORT_ERRORS)
+            retry_after = info['retry_after']
+            delay = (1.0 * (attempt + 1)) if info['in_flight_budget'] else (0.5 * (2 ** attempt))
+            if retry_after == 'http-date':
+                transient = False
+            elif isinstance(retry_after, (int, float)):
+                if retry_after > 10:
+                    transient = False
+                else:
+                    delay = max(delay, float(retry_after))
+            if not transient or attempt == max_attempts - 1:
                 raise
-            time.sleep(0.5 * (2 ** attempt))
+            print(
+                f"Velo: повтор запроса ({attempt + 2}/{max_attempts}) через {delay:.1f} с ({providers.format_error(exc)}).",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
 
 
 def transcribe(path, pcm, number, api_key):

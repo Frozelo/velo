@@ -1,8 +1,13 @@
 """OpenRouter requests with an optional PlusVibeAPI.ru fallback."""
+import contextlib
+import fcntl
+import http.client
 import json
 import os
 from pathlib import Path
+import ssl
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -11,6 +16,15 @@ import urllib.request
 BASES = {'openrouter': 'https://openrouter.ai/api/v1', 'plusvibe': 'https://plusvibeapi.ru/v1'}
 STATE = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) / f'voice-dictation-{os.getuid()}'
 COOLDOWN = 120
+TRANSPORT_ERRORS = (
+    urllib.error.URLError,
+    TimeoutError,
+    ConnectionError,
+    http.client.HTTPException,
+    ssl.SSLError,
+    json.JSONDecodeError,
+)
+_KEY_CACHE = {}
 
 
 def key(provider):
@@ -18,10 +32,21 @@ def key(provider):
     value = os.environ.get(variable)
     if value:
         return value
+    cached = _KEY_CACHE.get(provider)
+    if cached:
+        return cached
     try:
-        return subprocess.check_output(['secret-tool', 'lookup', 'application', 'voice-dictation', 'service', provider], stderr=subprocess.DEVNULL, text=True, timeout=5).strip()
+        found = subprocess.check_output(
+            ['secret-tool', 'lookup', 'application', 'voice-dictation', 'service', provider],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return ''
+    if found:
+        _KEY_CACHE[provider] = found
+    return found
 
 
 def primary_down():
@@ -39,13 +64,112 @@ def mark_down():
     os.replace(tmp, STATE / 'provider-health.json')
 
 
+def _parse_retry_after(headers):
+    if not headers:
+        return None
+    raw = headers.get('Retry-After')
+    if raw is None:
+        return None
+    raw = str(raw).strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+        return max(0.0, seconds)
+    except ValueError:
+        return 'http-date'
+
+
+def inspect_error(exc):
+    """Extract safe error metadata without exposing response bodies or keys."""
+    cached = getattr(exc, '_velo_error_info', None)
+    if cached is not None:
+        return cached
+    if isinstance(exc, urllib.error.HTTPError):
+        code = exc.code
+        retry_after = _parse_retry_after(getattr(exc, 'headers', None))
+        reason = None
+        if code in (402, 429, 403, 451, 502, 503):
+            try:
+                raw = exc.read(4096) if getattr(exc, 'fp', None) is not None else b''
+                if raw:
+                    payload = json.loads(raw.decode('utf-8', 'replace'))
+                    err = payload.get('error') if isinstance(payload, dict) else None
+                    meta = err.get('metadata') if isinstance(err, dict) else None
+                    candidate = meta.get('reason') if isinstance(meta, dict) else None
+                    if isinstance(candidate, str) and candidate and len(candidate) <= 64 and all(c.isalnum() or c in '_-' for c in candidate):
+                        reason = candidate
+            except Exception:
+                pass
+        in_flight = code == 402 and (reason == 'in_flight_budget_exhausted' or retry_after is not None)
+        info = {
+            'http_status': code,
+            'reason': reason,
+            'retry_after': retry_after,
+            'in_flight_budget': in_flight,
+            'error_kind': 'http',
+        }
+    else:
+        if isinstance(exc, TimeoutError):
+            kind = 'timeout'
+        elif isinstance(exc, json.JSONDecodeError):
+            kind = 'invalid_json'
+        elif isinstance(exc, (ConnectionError, http.client.HTTPException)):
+            kind = 'connection'
+        elif isinstance(exc, ssl.SSLError):
+            kind = 'tls'
+        else:
+            kind = 'transport'
+        info = {
+            'http_status': None,
+            'reason': None,
+            'retry_after': None,
+            'in_flight_budget': False,
+            'error_kind': kind,
+        }
+    try:
+        setattr(exc, '_velo_error_info', info)
+    except Exception:
+        pass
+    return info
+
+
+def format_error(exc):
+    info = inspect_error(exc)
+    if info['http_status'] is not None:
+        suffix = f" ({info['reason']})" if info['reason'] else ''
+        return f"HTTP {info['http_status']}{suffix}"
+    return f"{info['error_kind']}: {type(exc).__name__}"
+
+
 def unavailable(exc):
     if isinstance(exc, urllib.error.HTTPError):
-        return exc.code in (403, 408, 429, 451) or 500 <= exc.code < 600
-    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError))
+        return exc.code in (402, 403, 408, 429, 451) or 500 <= exc.code < 600
+    return isinstance(exc, TRANSPORT_ERRORS)
 
 
-def request(endpoint, build, primary_key):
+@contextlib.contextmanager
+def _provider_lock(provider):
+    """Serialize OpenRouter requests across processes to prevent 402 in_flight_budget_exhausted."""
+    if provider != 'openrouter':
+        yield
+        return
+    try:
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = STATE / 'openrouter-api.lock'
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        yield
+        return
+    with os.fdopen(fd, 'a+') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def request(endpoint, build, primary_key, timeout=None):
     """build(provider) -> (bytes, content_type, model). Never cross-use keys."""
     mode = os.environ.get('VELO_PROVIDER', 'auto')
     if mode not in ('auto', 'openrouter', 'plusvibe'):
@@ -67,16 +191,26 @@ def request(endpoint, build, primary_key):
         if not credential:
             continue
         data, content_type, model = build(provider)
-        req = urllib.request.Request(BASES[provider] + endpoint, data=data,
-            headers={'Authorization': 'Bearer ' + credential, 'Content-Type': content_type})
+        req = urllib.request.Request(
+            BASES[provider] + endpoint,
+            data=data,
+            headers={'Authorization': 'Bearer ' + credential, 'Content-Type': content_type},
+        )
+        effective_timeout = timeout if timeout is not None else (15 if provider == 'openrouter' and len(routes) > 1 else 45)
         try:
-            with urllib.request.urlopen(req, timeout=15 if provider == 'openrouter' and len(routes) > 1 else 45) as response:
-                result = json.load(response)
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            with _provider_lock(provider):
+                with urllib.request.urlopen(req, timeout=effective_timeout) as response:
+                    result = json.load(response)
+        except TRANSPORT_ERRORS as exc:
+            info = inspect_error(exc)
             last_error = exc
             if mode != 'auto' or provider != 'openrouter' or not unavailable(exc) or not fallback_key:
                 raise
-            mark_down()
+            # Transient in-flight budget contention should fall back for this request
+            # without blacklisting OpenRouter for the full cooldown window.
+            if not info['in_flight_budget']:
+                mark_down()
+            print(f"Velo: {provider} недоступен ({format_error(exc)}), переключаюсь на plusvibe.", file=sys.stderr, flush=True)
             uncertain = True
             continue
         usage = result.get('usage')
