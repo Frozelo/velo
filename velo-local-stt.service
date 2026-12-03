@@ -1,0 +1,12 @@
+[Unit]
+Description=Velo local STT HTTP server (GigaAM v3 ONNX CPU)
+After=default.target
+
+[Service]
+ExecStart=%h/.local/share/velo/local-stt/venv/bin/python /home/ivan/Projects/voice-dictation/local_stt.py
+Restart=on-failure
+RestartSec=3
+Nice=5
+
+[Install]
+WantedBy=default.target

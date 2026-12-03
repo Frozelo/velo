@@ -125,6 +125,39 @@ class RoutingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 polish.polish('длинный текст', 'or-test')
 
+    def test_auto_prefers_running_local_stt_and_falls_back_to_cloud_on_error(self):
+        marker = Path(self.tmp.name) / 'local-stt.json'
+        marker.write_text(json.dumps({'url': 'http://127.0.0.1:8765/v1', 'pid': os.getpid(), 'model': 'gigaam-v3-e2e-rnnt'}))
+        local_resp = io.BytesIO(json.dumps({'text': 'локально', 'usage': {'cost': 0.0, 'model': 'gigaam-v3-e2e-rnnt'}}).encode())
+        with patch.object(providers.urllib.request, 'urlopen', return_value=local_resp) as call:
+            result = providers.request('/audio/transcriptions', self.build, 'or-test')
+            self.assertEqual(call.call_count, 1)
+            req = call.call_args.args[0]
+            self.assertEqual(req.full_url, 'http://127.0.0.1:8765/v1/audio/transcriptions')
+            self.assertIsNone(req.get_header('Authorization'))
+            self.assertEqual(result['usage']['provider'], 'local')
+            self.assertEqual(result['usage']['cost'], 0.0)
+
+        # Chat completions (polish) must skip local STT and go directly to OpenRouter.
+        with patch.object(providers.urllib.request, 'urlopen', return_value=self.response()) as call:
+            result = providers.request('/chat/completions', self.build, 'or-test')
+            self.assertEqual(call.call_count, 1)
+            self.assertTrue(call.call_args.args[0].full_url.startswith(providers.BASES['openrouter']))
+
+        # If local daemon drops, auto mode falls back cleanly to OpenRouter without marking OpenRouter down.
+        with patch.object(providers.urllib.request, 'urlopen', side_effect=[ConnectionRefusedError('down'), self.response()]) as call:
+            result = providers.request('/audio/transcriptions', self.build, 'or-test')
+            self.assertEqual(call.call_count, 2)
+            self.assertEqual(result['usage']['provider'], 'openrouter')
+            self.assertNotIn('prior_attempt_cost_unknown', result['usage'])
+        self.assertTrue(providers.local_down())
+        self.assertFalse(providers.primary_down())
+
+    def test_forced_local_mode_stays_offline_for_chat(self):
+        with patch.dict(os.environ, {'VELO_PROVIDER': 'local'}):
+            with self.assertRaises(ValueError):
+                providers.request('/chat/completions', self.build, 'local-only')
+
 
 if __name__ == '__main__':
     unittest.main()

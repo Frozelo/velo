@@ -16,6 +16,9 @@ import urllib.request
 BASES = {'openrouter': 'https://openrouter.ai/api/v1', 'plusvibe': 'https://plusvibeapi.ru/v1'}
 STATE = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) / f'voice-dictation-{os.getuid()}'
 COOLDOWN = 120
+LOCAL_COOLDOWN = 15
+DEFAULT_LOCAL_URL = 'http://127.0.0.1:8765/v1'
+DEFAULT_LOCAL_MODEL = 'gigaam-v3-e2e-rnnt'
 TRANSPORT_ERRORS = (
     urllib.error.URLError,
     TimeoutError,
@@ -62,6 +65,49 @@ def mark_down():
     with os.fdopen(fd, 'w') as f:
         json.dump({'retry_after': time.time() + COOLDOWN}, f)
     os.replace(tmp, STATE / 'provider-health.json')
+
+
+def local_down():
+    try:
+        return json.loads((STATE / 'local-stt-health.json').read_text()).get('retry_after', 0) > time.time()
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def mark_local_down():
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='local-health-', dir=STATE)
+    with os.fdopen(fd, 'w') as f:
+        json.dump({'retry_after': time.time() + LOCAL_COOLDOWN}, f)
+    os.replace(tmp, STATE / 'local-stt-health.json')
+
+
+def local_stt_info():
+    """Return {'url', 'model'} if a local loopback STT daemon is configured or running."""
+    override = os.environ.get('VELO_LOCAL_STT_URL')
+    if override is not None:
+        cleaned = override.strip().rstrip('/')
+        if not cleaned or cleaned.lower() in ('0', 'off', 'none', 'false'):
+            return None
+        return {'url': cleaned, 'model': os.environ.get('VELO_LOCAL_STT_MODEL', DEFAULT_LOCAL_MODEL)}
+    try:
+        data = json.loads((STATE / 'local-stt.json').read_text())
+        pid = data.get('pid')
+        url = data.get('url')
+        if not isinstance(pid, int) or pid <= 0 or not isinstance(url, str) or not url:
+            return None
+        if not Path(f'/proc/{pid}').exists():
+            return None
+        return {'url': url.rstrip('/'), 'model': data.get('model') or DEFAULT_LOCAL_MODEL}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def local_model():
+    info = local_stt_info()
+    if info and info.get('model'):
+        return info['model']
+    return os.environ.get('VELO_LOCAL_STT_MODEL', DEFAULT_LOCAL_MODEL)
 
 
 def _parse_retry_after(headers):
@@ -172,31 +218,46 @@ def _provider_lock(provider):
 def request(endpoint, build, primary_key, timeout=None):
     """build(provider) -> (bytes, content_type, model). Never cross-use keys."""
     mode = os.environ.get('VELO_PROVIDER', 'auto')
-    if mode not in ('auto', 'openrouter', 'plusvibe'):
-        raise ValueError('VELO_PROVIDER должен быть auto, openrouter или plusvibe')
-    if primary_key == 'plusvibe-only':
+    if mode not in ('auto', 'local', 'openrouter', 'plusvibe'):
+        raise ValueError('VELO_PROVIDER должен быть auto, local, openrouter или plusvibe')
+    if primary_key in ('plusvibe-only', 'local-only'):
         primary_key = ''
-    fallback_key = key('plusvibe') if mode != 'openrouter' else ''
-    if mode == 'plusvibe':
+    is_stt = endpoint == '/audio/transcriptions'
+    local_info = local_stt_info() if is_stt else None
+    fallback_key = key('plusvibe') if mode not in ('openrouter', 'local') else ''
+    if mode == 'local':
+        if not is_stt:
+            raise ValueError('Локальный режим отключён для облачной редактуры')
+        routes = [('local', 'local-no-key')]
+    elif mode == 'plusvibe':
         routes = [('plusvibe', fallback_key)]
     elif mode == 'openrouter':
         routes = [('openrouter', primary_key)]
-    elif primary_down() and fallback_key:
-        routes = [('plusvibe', fallback_key)]
     else:
-        routes = [('openrouter', primary_key)] + ([('plusvibe', fallback_key)] if fallback_key else [])
+        cloud_routes = (
+            [('plusvibe', fallback_key)]
+            if (primary_down() and fallback_key)
+            else ([('openrouter', primary_key)] + ([('plusvibe', fallback_key)] if fallback_key else []))
+        )
+        if is_stt and local_info and not local_down():
+            routes = [('local', 'local-no-key')] + cloud_routes
+        else:
+            routes = cloud_routes
     last_error = None
     uncertain = False
-    for provider, credential in routes:
+    for idx, (provider, credential) in enumerate(routes):
         if not credential:
             continue
         data, content_type, model = build(provider)
-        req = urllib.request.Request(
-            BASES[provider] + endpoint,
-            data=data,
-            headers={'Authorization': 'Bearer ' + credential, 'Content-Type': content_type},
-        )
-        effective_timeout = timeout if timeout is not None else (15 if provider == 'openrouter' and len(routes) > 1 else 45)
+        if provider == 'local':
+            base = local_info['url'] if local_info else DEFAULT_LOCAL_URL
+            headers = {'Content-Type': content_type}
+            effective_timeout = timeout if timeout is not None else 20
+        else:
+            base = BASES[provider]
+            headers = {'Authorization': 'Bearer ' + credential, 'Content-Type': content_type}
+            effective_timeout = timeout if timeout is not None else (15 if provider == 'openrouter' and len(routes) > 1 else 45)
+        req = urllib.request.Request(base + endpoint, data=data, headers=headers)
         try:
             with _provider_lock(provider):
                 with urllib.request.urlopen(req, timeout=effective_timeout) as response:
@@ -204,6 +265,13 @@ def request(endpoint, build, primary_key, timeout=None):
         except TRANSPORT_ERRORS as exc:
             info = inspect_error(exc)
             last_error = exc
+            has_next = any(cred for _, cred in routes[idx + 1:])
+            if provider == 'local':
+                if mode != 'auto' or not has_next:
+                    raise
+                mark_local_down()
+                print(f"Velo: локальный STT недоступен ({format_error(exc)}), переключаюсь на облако.", file=sys.stderr, flush=True)
+                continue
             if mode != 'auto' or provider != 'openrouter' or not unavailable(exc) or not fallback_key:
                 raise
             # Transient in-flight budget contention should fall back for this request
@@ -219,7 +287,9 @@ def request(endpoint, build, primary_key, timeout=None):
         # retain its raw cost separately until the currency is confirmed.
         if provider == 'plusvibe' and 'cost' in usage:
             usage['provider_reported_cost'] = usage.pop('cost')
-        usage.update({'provider': provider, 'model': model})
+        elif provider == 'local':
+            usage.setdefault('cost', 0.0)
+        usage.update({'provider': provider, 'model': usage.get('model') if provider == 'local' and usage.get('model') else model})
         if uncertain:
             usage['prior_attempt_cost_unknown'] = True
         result['usage'] = usage

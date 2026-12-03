@@ -185,13 +185,25 @@ def paste(window):
         time.sleep(0.05)
 
 def key():
-    # A non-empty sentinel allows the normal pipeline when only PlusVibe is set.
-    # providers.request never sends this sentinel to a server.
-    return providers.key('openrouter') or ('plusvibe-only' if providers.key('plusvibe') else '')
+    # Non-empty sentinels allow the normal pipeline when PlusVibe or local STT is active.
+    # providers.request never sends these sentinels to a server.
+    if os.environ.get('VELO_PROVIDER') == 'local':
+        return 'local-only'
+    return (
+        providers.key('openrouter')
+        or ('plusvibe-only' if providers.key('plusvibe') else '')
+        or ('local-only' if providers.local_stt_info() else '')
+    )
+
 
 def transcribe(audio, api_key, language=None, return_usage=False):
     def build(provider):
-        model = MODEL if provider == 'openrouter' else os.environ.get('VELO_PLUSVIBE_STT_MODEL', 'whisper-large-v3-turbo')
+        if provider == 'openrouter':
+            model = MODEL
+        elif provider == 'local':
+            model = providers.local_model()
+        else:
+            model = os.environ.get('VELO_PLUSVIBE_STT_MODEL', 'whisper-large-v3-turbo')
         boundary = '----voice-' + uuid.uuid4().hex
         chunks = []
         def field(name, data, filename=None):

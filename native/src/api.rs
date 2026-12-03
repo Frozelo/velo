@@ -4,6 +4,8 @@ use reqwest::blocking::{Client, multipart};
 use serde_json::{Value, json};
 use std::{
     env,
+    fs,
+    path::PathBuf,
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -45,6 +47,9 @@ pub struct Api {
     bases: [String; 2],
     mode: Provider,
     primary_retry: Option<Instant>,
+    local_retry: Option<Instant>,
+    local_override: Option<(String, String)>,
+    allow_local_autodiscovery: bool,
     pub attempts: Vec<Value>,
 }
 
@@ -53,6 +58,45 @@ pub struct Transcript {
     pub usage: Value,
     pub provider: &'static str,
     pub model: String,
+}
+
+fn discover_local_stt() -> Option<(String, String)> {
+    if let Ok(override_url) = env::var("VELO_LOCAL_STT_URL") {
+        let cleaned = override_url.trim().trim_end_matches('/').to_string();
+        if cleaned.is_empty()
+            || matches!(
+                cleaned.to_ascii_lowercase().as_str(),
+                "0" | "off" | "none" | "false"
+            )
+        {
+            return None;
+        }
+        let model = env::var("VELO_LOCAL_STT_MODEL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "gigaam-v3-e2e-rnnt".into());
+        return Some((cleaned, model));
+    }
+    let runtime = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let uid = unsafe { libc::getuid() };
+    let marker = runtime
+        .join(format!("voice-dictation-{uid}"))
+        .join("local-stt.json");
+    let raw = fs::read_to_string(marker).ok()?;
+    let data: Value = serde_json::from_str(&raw).ok()?;
+    let pid = data["pid"].as_u64()?;
+    let url = data["url"].as_str()?.trim_end_matches('/').to_string();
+    if pid == 0 || url.is_empty() || !PathBuf::from(format!("/proc/{pid}")).exists() {
+        return None;
+    }
+    let model = data["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gigaam-v3-e2e-rnnt")
+        .to_string();
+    Some((url, model))
 }
 
 fn key(service: &str, variable: &str) -> String {
@@ -116,8 +160,8 @@ impl Api {
             key("openrouter", "OPENROUTER_API_KEY"),
             key("plusvibe", "PLUSVIBE_API_KEY"),
         ];
-        if keys.iter().all(String::is_empty) {
-            bail!("No API keys in Secret Service or environment")
+        if keys.iter().all(String::is_empty) && discover_local_stt().is_none() {
+            bail!("No API keys in Secret Service or environment (and no local STT daemon running)")
         }
         Ok(Self {
             client: Client::builder()
@@ -133,6 +177,9 @@ impl Api {
             ],
             mode,
             primary_retry: None,
+            local_retry: None,
+            local_override: None,
+            allow_local_autodiscovery: true,
             attempts: Vec::new(),
         })
     }
@@ -141,6 +188,7 @@ impl Api {
         if self.mode != mode {
             self.mode = mode;
             self.primary_retry = None;
+            self.local_retry = None;
         }
     }
 
@@ -152,8 +200,127 @@ impl Api {
         self.request(Operation::Edit(text), cancel)
     }
 
+    fn resolve_local_stt(&self) -> Option<(String, String)> {
+        if let Some(over) = &self.local_override {
+            return Some(over.clone());
+        }
+        if self.allow_local_autodiscovery {
+            return discover_local_stt();
+        }
+        None
+    }
+
+    fn try_local_transcribe(
+        &mut self,
+        wav: &[u8],
+        local_base: &str,
+        local_model: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Transcript>> {
+        check_cancel(cancel)?;
+        let attempt_start = Instant::now();
+        let part = multipart::Part::bytes(wav.to_vec())
+            .file_name("recording.wav")
+            .mime_str("audio/wav")?;
+        let form = multipart::Form::new()
+            .text("model", local_model.to_string())
+            .text("language", "ru")
+            .part("file", part);
+        let response = self
+            .client
+            .post(format!("{local_base}/audio/transcriptions"))
+            .multipart(form)
+            .timeout(Duration::from_secs(20))
+            .send();
+        match response {
+            Ok(resp) if resp.status().is_success() => {
+                let code = resp.status().as_u16();
+                match resp.json::<Value>() {
+                    Ok(data) => {
+                        let text = data["text"].as_str().unwrap_or("").trim().to_string();
+                        let usage = data.get("usage").cloned().unwrap_or_else(|| json!({"cost": 0.0}));
+                        let model = usage["model"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(local_model)
+                            .to_string();
+                        self.attempts.push(json!({
+                            "provider": "local",
+                            "model": model,
+                            "attempt": 1,
+                            "http_status": code,
+                            "seconds": attempt_start.elapsed().as_secs_f64(),
+                            "error_kind": if text.is_empty() { "empty_transcript" } else { "none" },
+                            "usage": usage,
+                        }));
+                        if text.is_empty() {
+                            eprintln!("Velo native API: local STT returned empty text; falling back to cloud");
+                            return Ok(None);
+                        }
+                        return Ok(Some(Transcript {
+                            text,
+                            usage,
+                            provider: "local",
+                            model,
+                        }));
+                    }
+                    Err(error) => {
+                        let kind = network_kind(&error);
+                        self.attempts.push(json!({
+                            "provider": "local",
+                            "model": local_model,
+                            "attempt": 1,
+                            "http_status": code,
+                            "seconds": attempt_start.elapsed().as_secs_f64(),
+                            "error_kind": kind,
+                            "cost_unknown": false,
+                        }));
+                        eprintln!("Velo native API: local STT {kind}; falling back to cloud");
+                    }
+                }
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                self.attempts.push(json!({
+                    "provider": "local",
+                    "model": local_model,
+                    "attempt": 1,
+                    "http_status": code,
+                    "seconds": attempt_start.elapsed().as_secs_f64(),
+                    "error_kind": "http",
+                    "cost_unknown": false,
+                }));
+                eprintln!("Velo native API: local STT HTTP {code}; falling back to cloud");
+            }
+            Err(error) => {
+                let kind = network_kind(&error);
+                self.attempts.push(json!({
+                    "provider": "local",
+                    "model": local_model,
+                    "attempt": 1,
+                    "http_status": Value::Null,
+                    "seconds": attempt_start.elapsed().as_secs_f64(),
+                    "error_kind": kind,
+                    "cost_unknown": false,
+                }));
+                eprintln!("Velo native API: local STT {kind}; falling back to cloud");
+            }
+        }
+        self.local_retry = Some(Instant::now() + Duration::from_secs(15));
+        Ok(None)
+    }
+
     fn request(&mut self, operation: Operation<'_>, cancel: &AtomicBool) -> Result<Transcript> {
         self.attempts.clear();
+        if let Operation::Transcribe(wav) = operation
+            && self.mode == Provider::Auto
+            && !self.local_retry.is_some_and(|at| Instant::now() < at)
+            && let Some((local_base, local_model)) = self.resolve_local_stt()
+            && let Some(transcript) =
+                self.try_local_transcribe(wav, &local_base, &local_model, cancel)?
+        {
+            return Ok(transcript);
+        }
         let started = Instant::now();
         let budget = operation.budget();
         let max_attempts = match operation {
@@ -406,6 +573,9 @@ mod tests {
             bases: [format!("{base}/primary"), format!("{base}/backup")],
             mode: crate::settings::Provider::Auto,
             primary_retry: None,
+            local_retry: None,
+            local_override: None,
+            allow_local_autodiscovery: false,
             attempts: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
@@ -515,6 +685,9 @@ mod tests {
             bases: [format!("{base}/primary"), format!("{base}/backup")],
             mode: crate::settings::Provider::Auto,
             primary_retry: None,
+            local_retry: None,
+            local_override: None,
+            allow_local_autodiscovery: false,
             attempts: Vec::new(),
         };
         assert_eq!(
@@ -628,6 +801,9 @@ mod tests {
             bases: [base.clone(), base],
             mode: crate::settings::Provider::PlusVibe,
             primary_retry: None,
+            local_retry: None,
+            local_override: None,
+            allow_local_autodiscovery: false,
             attempts: Vec::new(),
         };
         (api, server)
@@ -760,6 +936,9 @@ mod tests {
             bases: [format!("{base}/primary"), format!("{base}/backup")],
             mode: crate::settings::Provider::Auto,
             primary_retry: None,
+            local_retry: None,
+            local_override: None,
+            allow_local_autodiscovery: false,
             attempts: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
@@ -776,5 +955,78 @@ mod tests {
         assert_eq!(second.text, "retried ok");
         assert_eq!(api.attempts.len(), 2);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn local_stt_runs_first_and_falls_back_to_cloud_on_failure() {
+        use std::{
+            io::{BufRead, Read, Write},
+            net::TcpListener,
+            sync::atomic::AtomicBool,
+            thread,
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let responses = [
+                (200, r#"{"text":"локальный ответ","usage":{"cost":0.0,"model":"gigaam-v3-e2e-rnnt"}}"#),
+                (503, "{}"),
+                (200, r#"{"text":"облачный резерв","usage":{"cost":0.001}}"#),
+            ];
+            let mut routes = Vec::new();
+            for (code, body) in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("content-length:") {
+                        length = line.split(':').nth(1).unwrap().trim().parse::<usize>().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                routes.push(first);
+                write!(
+                    socket,
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            routes
+        });
+        let mut api = super::Api {
+            client: reqwest::blocking::Client::builder().no_proxy().build().unwrap(),
+            keys: ["primary".into(), String::new()],
+            bases: [format!("{base}/cloud"), String::new()],
+            mode: crate::settings::Provider::Auto,
+            primary_retry: None,
+            local_retry: None,
+            local_override: Some((format!("{base}/local"), "gigaam-v3-e2e-rnnt".into())),
+            allow_local_autodiscovery: false,
+            attempts: Vec::new(),
+        };
+        let cancel = AtomicBool::new(false);
+        let first = api.transcribe(b"wav", &cancel).unwrap();
+        assert_eq!(first.provider, "local");
+        assert_eq!(first.text, "локальный ответ");
+
+        let second = api.transcribe(b"wav", &cancel).unwrap();
+        assert_eq!(second.provider, "openrouter");
+        assert_eq!(second.text, "облачный резерв");
+        assert!(api.local_retry.is_some());
+
+        let routes = server.join().unwrap();
+        assert!(routes[0].contains("/local/audio/transcriptions"));
+        assert!(routes[1].contains("/local/audio/transcriptions"));
+        assert!(routes[2].contains("/cloud/audio/transcriptions"));
     }
 }

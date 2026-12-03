@@ -98,6 +98,21 @@ secret-tool store --label='Velo PlusVibe' application voice-dictation service pl
 
 Результаты сохраняют фактический сервис и модель. Стоимость PlusVibe.ru не считается долларами без подтверждённой валюты; статистика помечается неполной. Живая диктовка успешно прошла через PlusVibe: Whisper Turbo обработал оба аудиофрагмента, Gemini выполнил редактуру. В ранних диагностических запросах Whisper возвращал HTTP 502, поэтому временные ошибки сервиса всё ещё возможны. Состояние VPN при успешном тесте отдельно не подтверждалось. Документация: https://plusvibeapi.ru/docs/transcription.
 
+## Локальное распознавание (GigaAM v3 ONNX CPU)
+
+Опциональный локальный HTTP-демон [local_stt.py](local_stt.py) запускает модель `gigaam-v3-e2e-rnnt` (INT8 ONNX, встроенная пунктуация, ~420 МиБ RAM, 0 МиБ VRAM) строго на `127.0.0.1:8765` с OpenAI-совместимым `/v1/audio/transcriptions`. Длинные записи (> 18 с) сервер автоматически режет по тихим окнам.
+
+Установка изолированного окружения и модели в `~/.local/share/velo/local-stt/`:
+
+```sh
+bash scripts/setup-local-stt.sh
+cp velo-local-stt.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now velo-local-stt.service
+```
+
+В режиме `VELO_PROVIDER=auto` (по умолчанию) и Python-версия, и `velo-native` автоматически обнаруживают запущенный локальный демон по маркеру `$XDG_RUNTIME_DIR/voice-dictation-UID/local-stt.json` и используют его первым (`cost = 0.0`). Если остановить `velo-local-stt.service`, клиенты автоматически переходят на OpenRouter/PlusVibe без перезапуска. Для полностью офлайн-режима можно задать `VELO_PROVIDER=local` и `VELO_POLISH=0`.
+
 ## Нативный Rust-прототип
 
 Начат поэтапный перенос: код и инструкция в [native/README.md](native/README.md). Это отдельный проверяемый вариант системной интеграции, а не полная замена Python. По умолчанию продолжает работать прежний сервис.
