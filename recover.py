@@ -44,7 +44,8 @@ def resume(path, api_key):
                 text, _ = sessions.transcribe(path, pcm, number, api_key)
             except sessions.EmptyTranscriptError:
                 return sessions.full_transcript(path, api_key)
-            parts.append(text)
+            if text.strip():
+                parts.append(text.strip())
             previous = end
     if not parts:
         raise ValueError('Сохранённая запись пуста')

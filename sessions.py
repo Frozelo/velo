@@ -55,13 +55,17 @@ def resolve(identifier):
 
 
 @contextlib.contextmanager
-def lock(path):
-    with (path / 'lock').open('a') as f:
+def lock(path, name='lock', blocking=False):
+    with (path / name).open('a') as f:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f, flags)
         except BlockingIOError:
             raise RuntimeError('Эта сессия ещё обрабатывается') from None
-        yield
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def status(path, value):
@@ -112,12 +116,16 @@ def retry(call, attempts_path, max_attempts=3):
             time.sleep(delay)
 
 
-def transcribe(path, pcm, number, api_key):
+def transcribe(path, pcm, number, api_key, skip_silence=False):
     from chunked import wav_bytes
     target = path / f'chunk-{number:06d}.json'
     if target.exists():
         saved = json.loads(target.read_text())
         return saved['text'], saved['usage']
+    if skip_silence and is_quiet(pcm):
+        usage = {'skipped_silence': True, 'cost': 0.0}
+        write(target, {'text': '', 'usage': usage})
+        return '', usage
     audio = path / f'chunk-{number:06d}.wav'
     audio.write_bytes(wav_bytes(pcm))
     text, usage = retry(lambda: voice.transcribe(audio, api_key, language='ru', return_usage=True), path / f'attempts-{number:06d}.jsonl')
@@ -128,6 +136,11 @@ def transcribe(path, pcm, number, api_key):
     write(target, {'text': text, 'usage': usage})
     audio.unlink(missing_ok=True)
     return text, usage
+
+
+def discard(path):
+    """Remove an empty or trivial session without leaving failed artifacts."""
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def save_text(path, text, name='raw.json'):

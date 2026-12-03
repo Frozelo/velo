@@ -177,6 +177,104 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o700)
         self.assertEqual((self.path / 'session.json').stat().st_mode & 0o777, 0o600)
 
+    def _run_chunked_with_pcm(self, pcm, insert=True, transcribe_side_effect=None, transcribe_return=('Привет мир', {'cost': .001}), copy_side_effect=None):
+        read_fd, write_fd = os.pipe()
+        import threading
+        def feed():
+            try:
+                view = memoryview(pcm)
+                for offset in range(0, len(view), 8192):
+                    os.write(write_fd, view[offset:offset + 8192])
+            finally:
+                os.close(write_fd)
+        writer = threading.Thread(target=feed)
+        writer.start()
+        handlers = {}
+        class Process:
+            stdout = os.fdopen(read_fd, 'rb')
+            def poll(self):
+                return 0
+            def wait(self, timeout=None):
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+                return 0
+            def send_signal(self, value):
+                pass
+            def terminate(self):
+                pass
+            def kill(self):
+                pass
+        process = Process()
+        transcribe_kwargs = {'side_effect': transcribe_side_effect} if transcribe_side_effect is not None else {'return_value': transcribe_return}
+        with patch.object(voice, 'STATE', Path(self.tmp.name) / 'runtime'), \
+             patch.object(chunked.signal, 'signal', side_effect=lambda sig, fn: handlers.update({sig: fn})), \
+             patch.object(voice, 'key', return_value='dummy'), \
+             patch.object(voice, 'focused_window', return_value=None), \
+             patch.object(chunked.status_ui, 'start'), \
+             patch.object(chunked.subprocess, 'Popen', return_value=process), \
+             patch.object(chunked.subprocess, 'run', side_effect=copy_side_effect) as copy_call, \
+             patch.dict(os.environ, {'VELO_POLISH': '0'}), \
+             patch.object(voice, 'transcribe', **transcribe_kwargs) as api:
+            rc = chunked.run(insert)
+        writer.join()
+        process.stdout.close()
+        return rc, api, copy_call
+
+    def test_silent_tail_is_skipped_without_api_call(self):
+        from array import array
+        import sys
+        tone = array('h', [3000, -3000] * int(16000 * 4.5 / 2))
+        if sys.byteorder != 'little':
+            tone.byteswap()
+        pcm = tone.tobytes() + bytes(int(0.45 * 16000 * 2))
+        rc, api, _ = self._run_chunked_with_pcm(pcm, insert=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(api.call_count, 1)
+
+    def test_trivial_short_silent_press_is_skipped_without_api_or_error(self):
+        before = set(sessions.ROOT.iterdir())
+        rc, api, _ = self._run_chunked_with_pcm(bytes(2676), insert=True)
+        self.assertEqual(rc, 0)
+        api.assert_not_called()
+        self.assertEqual(set(sessions.ROOT.iterdir()), before)
+
+    def test_click_tail_empty_transcript_reuses_recognized_prefix(self):
+        from array import array
+        import sys
+        tone = array('h', [3000, -3000] * int(16000 * 4.5 / 2))
+        if sys.byteorder != 'little':
+            tone.byteswap()
+        # 4.5s speech + 0.3s pause to trigger split + 0.4s tail with a tiny key-release click
+        tail = bytearray(int(0.4 * 16000 * 2))
+        for i in range(0, 640, 2):
+            tail[i:i + 2] = (50).to_bytes(2, 'little', signed=True)
+        pcm = tone.tobytes() + bytes(int(0.3 * 16000 * 2)) + bytes(tail)
+        rc, api, _ = self._run_chunked_with_pcm(
+            pcm,
+            insert=True,
+            transcribe_side_effect=[('Первая фраза', {'cost': .001}), ('', {'cost': .0001})],
+        )
+        self.assertEqual(rc, 0)
+        # Only 2 calls (chunk 0 + chunk 1), no full_transcript re-transcription needed.
+        self.assertEqual(api.call_count, 2)
+
+    def test_delivery_failure_does_not_duplicate_cost_or_clobber_ready_status(self):
+        from array import array
+        import subprocess
+        import sys
+        tone = array('h', [3000, -3000] * int(16000 * 1.0 / 2))
+        if sys.byteorder != 'little':
+            tone.byteswap()
+        rc, _, _ = self._run_chunked_with_pcm(
+            tone.tobytes(),
+            insert=True,
+            copy_side_effect=subprocess.CalledProcessError(1, ['wl-copy']),
+        )
+        self.assertEqual(rc, 1)
+        saved = [p.parent for p in sessions.ROOT.glob('*/session.json') if p.parent != self.path][0]
+        self.assertEqual(json.loads((saved / 'session.json').read_text())['status'], 'ready')
+        cost_lines = [line for line in cost_stats.FILE.read_text().splitlines() if line.strip()]
+        self.assertEqual(len(cost_lines), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

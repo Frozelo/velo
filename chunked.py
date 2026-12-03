@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
 """Experimental chunked transcription; run, speak, then press Ctrl+C."""
 import concurrent.futures
+import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
-import contextlib
 import time
 import wave
 import voice
 import providers
 import polish
 import cost_stats
+import segmenter as segmenter_mod
 import sessions
 import ui_state as status_ui
 from segmenter import Segmenter
 
 RATE = 16000
 CHUNK_BYTES = RATE * 2 * 5
+
 
 def wav_bytes(pcm):
     output = io.BytesIO()
@@ -31,8 +34,35 @@ def wav_bytes(pcm):
         wav.writeframes(pcm)
     return output.getvalue()
 
-def send_chunk(pcm, api_key, directory, number):
-    return sessions.transcribe(Path(directory), pcm, number, api_key)
+
+def send_chunk(pcm, api_key, directory, number, skip_silence=False):
+    return sessions.transcribe(Path(directory), pcm, number, api_key, skip_silence=skip_silence)
+
+
+def _safe_ui_publish(phase, session_name=None):
+    try:
+        status_ui.publish(phase, session_name)
+    except OSError as exc:
+        print(f'Velo: не удалось обновить состояние панели: {exc}', file=sys.stderr, flush=True)
+
+
+def _safe_ui_start():
+    try:
+        status_ui.start()
+    except OSError as exc:
+        print(f'Velo: не удалось запустить панель состояния: {exc}', file=sys.stderr, flush=True)
+
+
+def _maybe_cleanup():
+    marker = voice.STATE / 'last-cleanup'
+    try:
+        if marker.exists() and time.time() - marker.stat().st_mtime < 3600:
+            return
+        sessions.cleanup()
+        marker.touch()
+    except OSError:
+        pass
+
 
 def main():
     insert = '--insert' in sys.argv[1:]
@@ -50,51 +80,74 @@ def main():
             return 1
     return run(insert)
 
+
 def run(insert):
     stopped_at = None
     cancelled = False
     process = None
+
     def cancel(signum, frame):
         nonlocal cancelled
         cancelled = True
         stop(signum, frame)
+
     def check_cancel():
         if cancelled:
             raise InterruptedError("Диктовка отменена")
+
     def stop(signum, frame):
         nonlocal stopped_at
         if stopped_at is None:
             stopped_at = time.monotonic()
             if process is not None and process.poll() is None:
-                process.send_signal(signal.SIGINT)
+                try:
+                    process.send_signal(signal.SIGINT)
+                except OSError:
+                    pass
+
     signal.signal(signal.SIGUSR1, cancel)
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     os.umask(0o077)
-    sessions.cleanup()
-    api_key = voice.key()
-    if not api_key:
-        if insert:
-            voice.notify('Нет ключа OpenRouter.')
-        raise SystemExit('Ключ OpenRouter недоступен')
     voice.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(voice.STATE, 0o700)
-    window = voice.focused_window()
+    window = voice.focused_window() if insert else None
     session = sessions.create()
+    process = subprocess.Popen(
+        ['pw-record', '--raw', '--rate', str(RATE), '--channels', '1', '--format', 's16', '-'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    if stopped_at is not None and process.poll() is None:
+        try:
+            process.send_signal(signal.SIGINT)
+        except OSError:
+            pass
     if insert:
-        status_ui.publish("recording", session.name)
-        status_ui.start()
-    process = subprocess.Popen(['pw-record', '--raw', '--rate', str(RATE), '--channels', '1', '--format', 's16', '-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if stopped_at is not None:
-        process.send_signal(signal.SIGINT)
-    if insert:
+        _safe_ui_publish('recording', session.name)
+        _safe_ui_start()
         voice.notify('Запись началась. Отпусти клавишу, чтобы закончить.')
     else:
         print('Говори. Нажми Ctrl+C, чтобы закончить.', flush=True)
+    api_key = voice.key()
+    if not api_key:
+        if process.poll() is None:
+            process.terminate()
+            process.wait()
+        sessions.discard(session)
+        if insert:
+            _safe_ui_publish('failed', None)
+            voice.notify('Нет ключа OpenRouter.')
+        raise SystemExit('Ключ OpenRouter недоступен')
     segmenter = Segmenter()
     boundaries = []
     sessions.write(session / 'boundaries.json', boundaries)
     futures = []
+    chunk_meta = []
+    audible_chunks = False
+    accounted = False
+    finished = False
+    discarded = False
     try:
         with contextlib.ExitStack() as stack:
             stack.enter_context(sessions.lock(session))
@@ -103,8 +156,22 @@ def run(insert):
             # overlapping in-flight audio requests that trigger HTTP 402 budget limits.
             pool = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=1))
             tmp = str(session)
+            stdout_fd = process.stdout.fileno()
+            escalated_term = False
+            escalated_kill = False
             while True:
-                data = os.read(process.stdout.fileno(), 8192)
+                ready, _, _ = select.select([stdout_fd], [], [], 0.2)
+                if not ready:
+                    if stopped_at is not None and process.poll() is None:
+                        since_stop = time.monotonic() - stopped_at
+                        if since_stop > 3.0 and not escalated_kill:
+                            escalated_kill = True
+                            process.kill()
+                        elif since_stop > 1.5 and not escalated_term:
+                            escalated_term = True
+                            process.terminate()
+                    continue
+                data = os.read(stdout_fd, 8192)
                 if not data:
                     break
                 journal.write(data)
@@ -112,20 +179,36 @@ def run(insert):
                     os.fsync(journal.fileno())
                     boundaries.append((boundaries[-1] if boundaries else 0) + len(pcm))
                     sessions.write(session / 'boundaries.json', boundaries)
-                    futures.append(pool.submit(send_chunk, pcm, api_key, tmp, len(futures)))
+                    if not segmenter_mod.is_quiet(pcm):
+                        audible_chunks = True
+                    chunk_meta.append((len(pcm), segmenter_mod.rms(pcm)))
+                    futures.append(pool.submit(send_chunk, pcm, api_key, tmp, len(futures), True))
             process.wait()
             os.fsync(journal.fileno())
             sessions.status(session, 'processing')
             if insert:
-                status_ui.publish('cancelling' if cancelled else 'processing', session.name)
+                _safe_ui_publish('cancelling' if cancelled else 'processing', session.name)
             check_cancel()
             if stopped_at is None:
                 raise RuntimeError('Запись прервалась до остановки.')
             tail = segmenter.finish()
+            total_bytes = (boundaries[-1] if boundaries else 0) + len(tail)
+            tail_quiet = (not tail) or segmenter_mod.is_quiet(tail)
+            if insert and not audible_chunks and tail_quiet and (total_bytes < segmenter_mod.MIN_SPEECH_BYTES or not futures):
+                if futures:
+                    concurrent.futures.wait(futures)
+                discarded = True
+                stack.close()
+                sessions.discard(session)
+                _safe_ui_publish('cancelled', None)
+                voice.notify('Короткое или тихое нажатие пропущено.')
+                return 0
             if tail:
                 boundaries.append((boundaries[-1] if boundaries else 0) + len(tail))
                 sessions.write(session / 'boundaries.json', boundaries)
-                futures.append(pool.submit(send_chunk, tail, api_key, tmp, len(futures)))
+                chunk_meta.append((len(tail), segmenter_mod.rms(tail)))
+                skip_tail = bool(futures)
+                futures.append(pool.submit(send_chunk, tail, api_key, tmp, len(futures), skip_tail))
             if not futures:
                 raise RuntimeError('Запись слишком короткая.')
             # Never insert an incomplete transcript when a request fails.
@@ -136,12 +219,30 @@ def run(insert):
             if other_errors:
                 raise other_errors[0]
             if errors:
-                text = sessions.full_transcript(session, api_key)
+                empty_indices = [i for i, future in enumerate(futures) if isinstance(future.exception(), sessions.EmptyTranscriptError)]
+                text = ''
+                if (
+                    len(futures) > 1
+                    and empty_indices == [len(futures) - 1]
+                    and chunk_meta[-1][0] < RATE * 2
+                    and chunk_meta[-1][1] < segmenter_mod.TAIL_CLICK_RMS_THRESHOLD
+                ):
+                    parts = [futures[i].result()[0] for i in range(len(futures) - 1)]
+                    text = ' '.join(part.strip() for part in parts if part.strip())
+                if not text:
+                    text = sessions.full_transcript(session, api_key)
             else:
                 results = [future.result() for future in futures]
                 parts = [result[0] for result in results]
                 text = ' '.join(part.strip() for part in parts if part.strip())
             if not text:
+                if insert and not audible_chunks and total_bytes < RATE * 2:
+                    discarded = True
+                    stack.close()
+                    sessions.discard(session)
+                    _safe_ui_publish('cancelled', None)
+                    voice.notify('Речь не обнаружена — пропущено.')
+                    return 0
                 raise RuntimeError('Сервис вернул пустой текст.')
             sessions.save_text(session, text)
             elapsed = time.monotonic() - stopped_at
@@ -150,7 +251,7 @@ def run(insert):
             edit_usage = None
             if insert and os.environ.get('VELO_POLISH', '1') != '0':
                 try:
-                    status_ui.publish('editing', session.name)
+                    _safe_ui_publish('editing', session.name)
                     text, edit_seconds, edit_usage = sessions.retry(
                         lambda: polish.polish(text, api_key),
                         session / 'attempts-edit.jsonl',
@@ -164,9 +265,11 @@ def run(insert):
                     edit_status = 'failed'
             check_cancel()
             sessions.finish(session)
+            finished = True
             if insert:
                 try:
                     sessions.account(session, edit_status)
+                    accounted = True
                 except OSError as exc:
                     print(f'Не удалось сохранить статистику: {exc}', file=sys.stderr)
             check_cancel()
@@ -185,28 +288,43 @@ def run(insert):
                 print(f'Готово за {elapsed:.2f} с после остановки; частей: {len(futures)}.\n{text}', flush=True)
                 print('Текст только показан в терминале, в активное окно не вставлен.')
             if insert:
-                status_ui.publish('ready', session.name)
+                _safe_ui_publish('ready', session.name)
             with (voice.STATE / 'chunked-timings.jsonl').open('a', encoding='utf-8') as f:
-                f.write(json.dumps({'chunks': len(futures), 'segmentation': 'pause-v1', 'chunk_seconds': [(end - (boundaries[i-1] if i else 0)) / (RATE * 2) for i, end in enumerate(boundaries)], 'stop_to_text_seconds': round(elapsed, 3),
+                f.write(json.dumps({
+                    'chunks': len(futures),
+                    'segmentation': 'pause-v1',
+                    'chunk_seconds': [(end - (boundaries[i - 1] if i else 0)) / (RATE * 2) for i, end in enumerate(boundaries)],
+                    'stop_to_text_seconds': round(elapsed, 3),
                     'edit_seconds': round(edit_seconds, 3) if edit_seconds is not None else None,
-                    'edit_status': edit_status, 'stop_to_delivery_seconds': round(time.monotonic() - stopped_at, 3)}) + '\n')
+                    'edit_status': edit_status,
+                    'stop_to_delivery_seconds': round(time.monotonic() - stopped_at, 3),
+                }) + '\n')
+        _maybe_cleanup()
     except Exception as exc:
-        sessions.status(session, 'cancelled' if cancelled else 'failed')
-        if insert:
-            status_ui.publish('cancelled' if cancelled else 'failed', session.name)
-        try:
-            sessions.account(session, 'failed')
-        except OSError:
-            pass
-        print(f'Ошибка: {exc}', file=sys.stderr)
-        if insert:
-            voice.notify(f'Запись сохранена для восстановления: {session.name}')
+        if not discarded:
+            if not finished:
+                sessions.status(session, 'cancelled' if cancelled else 'failed')
+            if insert:
+                _safe_ui_publish('cancelled' if cancelled else 'failed', session.name)
+            if not accounted:
+                try:
+                    sessions.account(session, 'failed')
+                except OSError:
+                    pass
+            print(f'Ошибка: {exc}', file=sys.stderr, flush=True)
+            if insert:
+                voice.notify(f'Запись сохранена для восстановления: {session.name}')
         return 1
     finally:
-        if process.poll() is None:
+        if process is not None and process.poll() is None:
             process.terminate()
-            process.wait()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
     return 0
+
 
 if __name__ == '__main__':
     sys.exit(main())
