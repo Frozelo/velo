@@ -230,7 +230,12 @@ class LocalRecognizer:
                     parts.append(piece.strip())
             self._last_used = self._clock()
         elapsed = self._clock() - t0
-        return ' '.join(parts), duration, elapsed
+        try:
+            import text_post
+            joined = text_post.normalize_punctuation(text_post.join_chunks(parts))
+        except Exception:
+            joined = ' '.join(parts)
+        return joined, duration, elapsed
 
 
 def write_marker(url, model_name, quantization):

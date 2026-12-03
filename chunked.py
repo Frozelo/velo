@@ -18,6 +18,7 @@ import polish
 import cost_stats
 import segmenter as segmenter_mod
 import sessions
+import text_post
 import ui_state as status_ui
 from segmenter import Segmenter
 
@@ -259,13 +260,15 @@ def run(insert, on_recording_stopped=None):
                     and chunk_meta[-1][1] < segmenter_mod.TAIL_CLICK_RMS_THRESHOLD
                 ):
                     parts = [futures[i].result()[0] for i in range(len(futures) - 1)]
-                    text = ' '.join(part.strip() for part in parts if part.strip())
+                    text = text_post.join_chunks(parts)
                 if not text:
                     text = sessions.full_transcript(session, api_key)
             else:
                 results = [future.result() for future in futures]
                 parts = [result[0] for result in results]
-                text = ' '.join(part.strip() for part in parts if part.strip())
+                text = text_post.join_chunks(parts)
+            glossary = text_post.load_glossary()
+            text = text_post.clean(text, glossary=glossary)
             if not text:
                 if insert and not audible_chunks and total_bytes < RATE * 2:
                     discarded = True
@@ -279,12 +282,22 @@ def run(insert, on_recording_stopped=None):
             elapsed = time.monotonic() - stopped_at
             edit_seconds = None
             edit_status = 'disabled'
+            edit_reason = None
             edit_usage = None
-            if insert and os.environ.get('VELO_POLISH', '1') != '0':
+            mode_polish = text_post.polish_mode() if insert else 'off'
+            run_polish = False
+            if mode_polish == 'always':
+                run_polish = True
+                edit_reason = 'always'
+            elif mode_polish == 'auto':
+                run_polish, edit_reason = text_post.needs_polish(text, glossary=glossary)
+                if not run_polish:
+                    edit_status = 'skipped_auto'
+            if run_polish:
                 try:
                     _safe_ui_publish('editing', session.name)
                     text, edit_seconds, edit_usage = sessions.retry(
-                        lambda: polish.polish(text, api_key),
+                        lambda: polish.polish(text, api_key, glossary=glossary),
                         session / 'attempts-edit.jsonl',
                         max_attempts=1,
                     )
@@ -330,6 +343,7 @@ def run(insert, on_recording_stopped=None):
                     'stop_to_text_seconds': round(elapsed, 3),
                     'edit_seconds': round(edit_seconds, 3) if edit_seconds is not None else None,
                     'edit_status': edit_status,
+                    'edit_reason': edit_reason,
                     'stop_to_delivery_seconds': round(time.monotonic() - stopped_at, 3),
                 }) + '\n')
         _maybe_cleanup()
