@@ -67,10 +67,61 @@ class LocalSttTests(unittest.TestCase):
             self.assertEqual(data['usage']['provider'], 'local')
             self.assertEqual(data['usage']['cost'], 0.0)
             self.assertEqual(rec.last_len, len(wav))
+
+            unload_req = urllib.request.Request(f'http://127.0.0.1:{port}/unload', data=b'', method='POST')
+            with urllib.request.urlopen(unload_req, timeout=3) as resp:
+                unloaded = json.load(resp)
+            self.assertEqual(unloaded['status'], 'ok')
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_idle_unload_and_lazy_reload(self):
+        from unittest.mock import patch
+
+        now = [100.0]
+        loads = []
+
+        class FakeModel:
+            def recognize(self, seg, sample_rate=16000):
+                return 'текст'
+
+        def fake_loader(name, quant):
+            loads.append((name, quant))
+            return FakeModel()
+
+        rec = local_stt.LocalRecognizer(
+            idle_seconds=300,
+            clock=lambda: now[0],
+            loader=fake_loader,
+        )
+        self.assertFalse(rec.is_loaded)
+        self.assertFalse(rec.unload_if_idle())
+
+        with patch.object(local_stt, 'decode_wav_mono_float32', return_value=([0.0] * 1600, 16000, 0.1)), \
+             patch.object(local_stt, 'split_long_audio', return_value=[[0.0] * 1600]):
+            text, dur, _ = rec.transcribe_wav(b'wav')
+            self.assertEqual(text, 'текст')
+            self.assertEqual(dur, 0.1)
+            self.assertTrue(rec.is_loaded)
+            self.assertEqual(len(loads), 1)
+
+            # Before 300s idle: stays loaded
+            now[0] += 299.0
+            self.assertFalse(rec.unload_if_idle())
+            self.assertTrue(rec.is_loaded)
+
+            # At 300s idle: unloads and frees memory
+            now[0] += 2.0
+            self.assertTrue(rec.unload_if_idle())
+            self.assertFalse(rec.is_loaded)
+
+            # Next transcription reloads automatically
+            text2, _, _ = rec.transcribe_wav(b'wav')
+            self.assertEqual(text2, 'текст')
+            self.assertTrue(rec.is_loaded)
+            self.assertEqual(len(loads), 2)
 
 
 if __name__ == '__main__':

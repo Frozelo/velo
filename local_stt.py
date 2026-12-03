@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Local OpenAI-compatible STT HTTP daemon powered by onnx-asr (GigaAM v3 on CPU)."""
 import argparse
+import ctypes
+import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -17,12 +19,32 @@ DEFAULT_HOST = '127.0.0.1'
 DEFAULT_PORT = 8765
 DEFAULT_MODEL = 'gigaam-v3-e2e-rnnt'
 DEFAULT_QUANT = 'int8'
+DEFAULT_IDLE_SECONDS = 300.0
 MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB
 MAX_SEGMENT_SECONDS = 18.0
 MIN_SEGMENT_SECONDS = 10.0
 
 STATE_DIR = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) / f'voice-dictation-{os.getuid()}'
 MARKER_PATH = STATE_DIR / 'local-stt.json'
+
+
+def _trim_heap():
+    gc.collect()
+    try:
+        libc = ctypes.CDLL('libc.so.6')
+        libc.malloc_trim(0)
+    except OSError:
+        pass
+
+
+def _rss_mib():
+    try:
+        for line in Path('/proc/self/status').read_text(encoding='utf-8').splitlines():
+            if line.startswith('VmRSS:'):
+                return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError):
+        pass
+    return 0.0
 
 
 def parse_multipart_file(content_type, body):
@@ -119,37 +141,95 @@ def split_long_audio(samples, rate, min_sec=MIN_SEGMENT_SECONDS, max_sec=MAX_SEG
 
 
 class LocalRecognizer:
-    def __init__(self, model_name=DEFAULT_MODEL, quantization=DEFAULT_QUANT):
+    def __init__(self, model_name=DEFAULT_MODEL, quantization=DEFAULT_QUANT, idle_seconds=DEFAULT_IDLE_SECONDS, clock=time.monotonic, loader=None):
         self.model_name = model_name
         self.quantization = quantization
+        self.idle_seconds = max(0.0, float(idle_seconds))
+        self._clock = clock
+        self._loader = loader
         self._lock = threading.Lock()
         self._model = None
+        self._last_used = 0.0
+
+    @property
+    def is_loaded(self):
+        return self._model is not None
+
+    def _load_unlocked(self):
+        t0 = self._clock()
+        if self._loader is not None:
+            self._model = self._loader(self.model_name, self.quantization)
+        else:
+            import numpy as np
+            import onnx_asr
+
+            model = onnx_asr.load_model(self.model_name, quantization=self.quantization)
+            model.recognize(np.zeros(8000, dtype=np.float32), sample_rate=16000)
+            self._model = model
+        self._last_used = self._clock()
+        elapsed = self._clock() - t0
+        print(
+            f'Velo local STT: loaded {self.model_name} ({self.quantization}) in {elapsed:.2f}s (rss={_rss_mib():.0f} MiB)',
+            file=sys.stderr,
+            flush=True,
+        )
+        return elapsed
 
     def load(self):
-        import numpy as np
-        import onnx_asr
+        with self._lock:
+            if self._model is not None:
+                return 0.0
+            return self._load_unlocked()
 
-        t0 = time.monotonic()
-        self._model = onnx_asr.load_model(self.model_name, quantization=self.quantization)
-        # Warmup once so first live dictation hits full speed immediately.
-        self._model.recognize(np.zeros(8000, dtype=np.float32), sample_rate=16000)
-        return time.monotonic() - t0
+    def unload(self, reason='manual'):
+        with self._lock:
+            if self._model is None:
+                return False
+            self._model = None
+            _trim_heap()
+            print(
+                f'Velo local STT: model unloaded ({reason}; rss={_rss_mib():.0f} MiB)',
+                file=sys.stderr,
+                flush=True,
+            )
+            return True
+
+    def unload_if_idle(self):
+        if self.idle_seconds <= 0:
+            return False
+        with self._lock:
+            if self._model is None:
+                return False
+            idle_for = self._clock() - self._last_used
+            if idle_for < self.idle_seconds:
+                return False
+            self._model = None
+            _trim_heap()
+            print(
+                f'Velo local STT: model unloaded after {idle_for:.0f}s idle (rss={_rss_mib():.0f} MiB)',
+                file=sys.stderr,
+                flush=True,
+            )
+            return True
 
     def transcribe_wav(self, wav_bytes):
         samples, rate, duration = decode_wav_mono_float32(wav_bytes)
         if len(samples) == 0:
             return '', duration, 0.0
         segments = split_long_audio(samples, rate)
-        t0 = time.monotonic()
+        t0 = self._clock()
         parts = []
         with self._lock:
+            if self._model is None:
+                self._load_unlocked()
             for seg in segments:
                 if len(seg) == 0:
                     continue
                 piece = self._model.recognize(seg, sample_rate=rate)
                 if isinstance(piece, str) and piece.strip():
                     parts.append(piece.strip())
-        elapsed = time.monotonic() - t0
+            self._last_used = self._clock()
+        elapsed = self._clock() - t0
         return ' '.join(parts), duration, elapsed
 
 
@@ -209,6 +289,8 @@ def make_handler(recognizer):
                         'status': 'ok',
                         'model': recognizer.model_name,
                         'quantization': recognizer.quantization,
+                        'loaded': getattr(recognizer, 'is_loaded', True),
+                        'idle_seconds': getattr(recognizer, 'idle_seconds', 0.0),
                     },
                 )
                 return
@@ -225,6 +307,10 @@ def make_handler(recognizer):
 
         def do_POST(self):
             path = self.path.split('?', 1)[0]
+            if path in ('/unload', '/v1/unload'):
+                unloaded = recognizer.unload(reason='http') if hasattr(recognizer, 'unload') else False
+                self._send_json(200, {'status': 'ok', 'unloaded': unloaded, 'loaded': getattr(recognizer, 'is_loaded', False)})
+                return
             if path not in ('/v1/audio/transcriptions', '/audio/transcriptions'):
                 self._send_json(404, {'error': {'message': 'Not found'}})
                 return
@@ -279,35 +365,63 @@ def main():
     parser.add_argument('--port', type=int, default=int(os.environ.get('VELO_LOCAL_STT_PORT', str(DEFAULT_PORT))))
     parser.add_argument('--model', default=os.environ.get('VELO_LOCAL_STT_MODEL', DEFAULT_MODEL))
     parser.add_argument('--quantization', default=os.environ.get('VELO_LOCAL_STT_QUANT', DEFAULT_QUANT))
+    parser.add_argument(
+        '--idle-seconds',
+        type=float,
+        default=float(os.environ.get('VELO_LOCAL_STT_IDLE_SECONDS', str(int(DEFAULT_IDLE_SECONDS)))),
+        help='Unload model from RAM after N idle seconds (0 disables auto-unload)',
+    )
+    parser.add_argument('--preload', action='store_true', help='Load model immediately at startup instead of on first request')
     parser.add_argument('--transcribe', help='Transcribe a single WAV file and exit')
     args = parser.parse_args()
 
     if args.host not in ('127.0.0.1', 'localhost', '::1'):
         raise SystemExit('Local STT server only binds to loopback (127.0.0.1 / localhost / ::1)')
 
-    recognizer = LocalRecognizer(model_name=args.model, quantization=args.quantization)
-    load_s = recognizer.load()
-    print(f'Velo local STT: loaded {args.model} ({args.quantization}) in {load_s:.2f}s', file=sys.stderr, flush=True)
+    recognizer = LocalRecognizer(
+        model_name=args.model,
+        quantization=args.quantization,
+        idle_seconds=args.idle_seconds,
+    )
 
     if args.transcribe:
+        recognizer.load()
         text, duration, elapsed = recognizer.transcribe_wav(Path(args.transcribe).read_bytes())
         print(f'[{duration:.2f}s -> {elapsed:.3f}s] {text}')
         return 0
 
+    if args.preload or args.idle_seconds <= 0:
+        recognizer.load()
+
     server = ThreadingHTTPServer((args.host, args.port), make_handler(recognizer))
     server.daemon_threads = True
     url = f'http://{args.host}:{args.port}/v1'
+    stop_event = threading.Event()
+
+    def idle_watcher():
+        interval = min(10.0, max(0.5, args.idle_seconds / 4.0))
+        while not stop_event.wait(interval):
+            recognizer.unload_if_idle()
+
+    if args.idle_seconds > 0:
+        threading.Thread(target=idle_watcher, daemon=True).start()
 
     def handle_signal(signum, frame):
+        stop_event.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
     write_marker(url, args.model, args.quantization)
-    print(f'Velo local STT: listening on {url}', file=sys.stderr, flush=True)
+    print(
+        f'Velo local STT: listening on {url} (idle_unload={args.idle_seconds:g}s, rss={_rss_mib():.0f} MiB)',
+        file=sys.stderr,
+        flush=True,
+    )
     try:
         server.serve_forever(poll_interval=0.25)
     finally:
+        stop_event.set()
         remove_marker()
         server.server_close()
     return 0
