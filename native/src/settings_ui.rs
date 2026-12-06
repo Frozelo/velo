@@ -1,4 +1,4 @@
-use crate::settings::{self, Config, Provider};
+use crate::settings::{self, Config, PolishMode, Provider};
 use anyhow::Result;
 use gtk::prelude::*;
 use std::{
@@ -10,7 +10,7 @@ use std::{
 #[derive(Clone)]
 struct Form {
     provider: gtk::DropDown,
-    polish: gtk::CheckButton,
+    polish: gtk::DropDown,
     description: gtk::Label,
     message: gtk::Label,
     save: gtk::Button,
@@ -27,6 +27,13 @@ impl Form {
             .unwrap_or_default()
     }
 
+    fn selected_polish(&self) -> PolishMode {
+        PolishMode::ALL
+            .get(self.polish.selected() as usize)
+            .copied()
+            .unwrap_or_default()
+    }
+
     fn proposed(&self) -> Config {
         let saved = self.saved.get().unwrap_or_default();
         Config {
@@ -36,7 +43,7 @@ impl Form {
                 saved.provider
             },
             polish: if self.polish.is_sensitive() {
-                self.polish.is_active()
+                self.selected_polish()
             } else {
                 saved.polish
             },
@@ -110,13 +117,24 @@ fn build(
     content.set_margin_end(24);
     let title = label("Провайдер распознавания");
     title.add_css_class("heading");
-    let provider =
-        gtk::DropDown::from_strings(&["Автоматически", "Только OpenRouter", "Только PlusVibe"]);
+    let provider = gtk::DropDown::from_strings(&[
+        "Автоматически",
+        "Только локально (GigaAM)",
+        "Только OpenRouter",
+        "Только PlusVibe",
+    ]);
     provider.set_tooltip_text(Some("Провайдер распознавания речи"));
     let description = label("");
-    let polish = gtk::CheckButton::with_label("Расставлять пунктуацию");
+    let polish_title = label("Облачная редактура текста");
+    polish_title.add_css_class("heading");
+    let polish = gtk::DropDown::from_strings(&[
+        "Выключена",
+        "Авто (длинные или сложные фразы)",
+        "Всегда",
+    ]);
+    polish.set_tooltip_text(Some("Режим постобработки через LLM-редактор"));
     let polish_note = label(
-        "Лёгкая редактура через текстовую модель: дополнительный платный запрос, до 8 секунд ожидания. При ошибке используется исходный текст.",
+        "В режиме «Авто» короткие чистые фразы вставляются мгновенно с локальным словарём (~/.config/velo/glossary.json), а длинные или с неизвестной латиницей отправляются на редактуру.",
     );
     polish_note.add_css_class("dim-label");
     let message = label("");
@@ -151,7 +169,7 @@ fn build(
                     selected = provider;
                     messages.push("Режим задан при запуске через VELO_PROVIDER. Убери эту переменную, чтобы менять провайдера здесь.".into());
                 }
-                Err(_) => messages.push("При запуске задан некорректный VELO_PROVIDER. Допустимые значения: auto, openrouter, plusvibe.".into()),
+                Err(_) => messages.push("При запуске задан некорректный VELO_PROVIDER. Допустимые значения: auto, local, openrouter, plusvibe.".into()),
             }
         }
         Ok(None) => {}
@@ -168,7 +186,7 @@ fn build(
             polish_blocked = true;
             match settings::parse_polish(&value) {
                 Ok(value) => polish_selected = value,
-                Err(_) => messages.push("Некорректный VELO_POLISH: допустимы 0 или 1.".into()),
+                Err(_) => messages.push("Некорректный VELO_POLISH: допустимы 0, 1, off, auto или always.".into()),
             }
             messages.push("Редактура задана при запуске через VELO_POLISH. Убери переменную, чтобы менять её здесь.".into());
         }
@@ -180,7 +198,12 @@ fn build(
     }
     provider.set_selected(Provider::ALL.iter().position(|p| *p == selected).unwrap() as u32);
     provider.set_sensitive(!blocked);
-    polish.set_active(polish_selected);
+    polish.set_selected(
+        PolishMode::ALL
+            .iter()
+            .position(|p| *p == polish_selected)
+            .unwrap() as u32,
+    );
     polish.set_sensitive(!polish_blocked);
     let form = Form {
         provider: provider.clone(),
@@ -197,6 +220,7 @@ fn build(
     content.append(&title);
     content.append(&provider);
     content.append(&description);
+    content.append(&polish_title);
     content.append(&polish);
     content.append(&polish_note);
     content.append(&note);
@@ -207,7 +231,7 @@ fn build(
     let changed = form.clone();
     let changed_handler = provider.connect_selected_notify(move |_| changed.changed());
     let changed = form.clone();
-    let polish_handler = polish.connect_toggled(move |_| changed.changed());
+    let polish_handler = polish.connect_selected_notify(move |_| changed.changed());
     let saving = form.clone();
     let save_handler = save.connect_clicked(move |_| saving.persist());
     let handlers = RefCell::new(Some((changed_handler, save_handler, polish_handler)));
@@ -279,17 +303,17 @@ pub(crate) fn exercise_form(app: &gtk::Application) {
         }
     }
     let root = Fixture(std::env::temp_dir().join(format!(
-            "velo-settings-form-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
+        "velo-settings-form-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
     let path = root.0.join("settings.json");
     let (window, form) = build(app, None, &path, Ok(None), Ok(None));
     assert!(!path.exists(), "Opening settings must not create a config");
-    form.provider.set_selected(2);
+    form.provider.set_selected(3); // PlusVibe
     assert!(form.save.is_sensitive());
     form.save.emit_clicked();
     assert_eq!(Config::load(&path).unwrap().provider, Provider::PlusVibe);
@@ -304,19 +328,20 @@ pub(crate) fn exercise_form(app: &gtk::Application) {
     assert_eq!(form.selected(), Provider::OpenRouter);
     assert!(!form.provider.is_sensitive());
     assert!(!form.save.is_sensitive());
-    form.polish.set_active(true);
+    form.polish.set_selected(1); // Auto
     form.save.emit_clicked();
-    assert!(Config::load(&path).unwrap().polish);
+    assert_eq!(Config::load(&path).unwrap().polish, PolishMode::Auto);
     assert_eq!(Config::load(&path).unwrap().provider, Provider::PlusVibe);
     window.close();
 
     let (window, form) = build(app, None, &path, Ok(None), Ok(Some("0".into())));
-    assert!(!form.polish.is_active());
+    assert_eq!(form.selected_polish(), PolishMode::Off);
     assert!(!form.polish.is_sensitive());
     form.provider.set_selected(0);
     form.save.emit_clicked();
-    assert!(
+    assert_eq!(
         Config::load(&path).unwrap().polish,
+        PolishMode::Auto,
         "An environment override must not overwrite the saved choice"
     );
     window.close();

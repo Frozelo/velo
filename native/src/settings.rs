@@ -14,16 +14,18 @@ const MAX_BYTES: u64 = 16 * 1024;
 pub enum Provider {
     #[default]
     Auto,
+    Local,
     OpenRouter,
     PlusVibe,
 }
 
 impl Provider {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::OpenRouter, Self::PlusVibe];
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Local, Self::OpenRouter, Self::PlusVibe];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Local => "local",
             Self::OpenRouter => "openrouter",
             Self::PlusVibe => "plusvibe",
         }
@@ -32,16 +34,20 @@ impl Provider {
     pub fn parse(value: &str) -> Result<Self> {
         match value {
             "auto" => Ok(Self::Auto),
+            "local" => Ok(Self::Local),
             "openrouter" => Ok(Self::OpenRouter),
             "plusvibe" => Ok(Self::PlusVibe),
-            _ => bail!("Допустимые режимы провайдера: auto, openrouter, plusvibe"),
+            _ => bail!("Допустимые режимы провайдера: auto, local, openrouter, plusvibe"),
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
             Self::Auto => {
-                "Сначала OpenRouter. При недоступности — PlusVibe, если для него сохранён ключ."
+                "Сначала локальный GigaAM (если запущен), затем OpenRouter и резервный PlusVibe."
+            }
+            Self::Local => {
+                "Только локальный STT-сервер (GigaAM v3). Аудио не отправляется в облако."
             }
             Self::OpenRouter => {
                 "Распознавание только через OpenRouter. Автоматического перехода на PlusVibe нет."
@@ -54,9 +60,53 @@ impl Provider {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PolishMode {
+    #[default]
+    Off,
+    Auto,
+    Always,
+}
+
+impl PolishMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Auto, Self::Always];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Always => "always",
+        }
+    }
+
+    pub fn parse_env(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "never" => Ok(Self::Off),
+            "auto" | "hybrid" => Ok(Self::Auto),
+            "1" | "always" | "true" => Ok(Self::Always),
+            _ => bail!("VELO_POLISH должен быть 0, 1, off, auto или always"),
+        }
+    }
+
+    fn parse_json(value: &serde_json::Value) -> Result<Self> {
+        if let Some(flag) = value.as_bool() {
+            return Ok(if flag { Self::Always } else { Self::Off });
+        }
+        if let Some(s) = value.as_str() {
+            return match s {
+                "off" => Ok(Self::Off),
+                "auto" => Ok(Self::Auto),
+                "always" => Ok(Self::Always),
+                _ => bail!("Параметр polish должен быть off, auto, always или true/false"),
+            };
+        }
+        bail!("Параметр polish должен быть off, auto, always или true/false")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub provider: Provider,
-    pub polish: bool,
+    pub polish: PolishMode,
 }
 
 pub fn path() -> Result<PathBuf> {
@@ -109,10 +159,8 @@ impl Config {
                 .context("В настройках Velo не указан провайдер")?,
         )?;
         let polish = match object.get("polish") {
-            None => false,
-            Some(value) => value
-                .as_bool()
-                .context("Параметр polish должен быть true или false")?,
+            None => PolishMode::Off,
+            Some(value) => PolishMode::parse_json(value)?,
         };
         Ok(Self { provider, polish })
     }
@@ -123,7 +171,11 @@ impl Config {
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
         crate::sessions::atomic_json(
             path,
-            &json!({"version":1, "provider":self.provider.as_str(), "polish":self.polish}),
+            &json!({
+                "version": 1,
+                "provider": self.provider.as_str(),
+                "polish": self.polish.as_str(),
+            }),
             false,
         )
     }
@@ -141,12 +193,8 @@ pub fn environment_value(variable: &str) -> Result<Option<String>> {
     }
 }
 
-pub fn parse_polish(value: &str) -> Result<bool> {
-    match value {
-        "0" => Ok(false),
-        "1" => Ok(true),
-        _ => bail!("VELO_POLISH должен быть 0 или 1"),
-    }
+pub fn parse_polish(value: &str) -> Result<PolishMode> {
+    PolishMode::parse_env(value)
 }
 
 pub fn config_at(path: &Path, provider: Option<&str>, polish: Option<&str>) -> Result<Config> {
@@ -181,13 +229,13 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             Self(env::temp_dir().join(format!(
-                    "velo-settings-{}-{}",
-                    std::process::id(),
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos()
-                )))
+                "velo-settings-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )))
         }
         fn path(&self) -> PathBuf {
             self.0.join("settings.json")
@@ -205,7 +253,7 @@ mod tests {
         assert_eq!(config_at(&f.path(), None, None).unwrap(), Config::default());
         Config {
             provider: Provider::PlusVibe,
-            polish: true,
+            polish: PolishMode::Auto,
         }
         .save(&f.path())
         .unwrap();
@@ -213,21 +261,28 @@ mod tests {
             config_at(&f.path(), None, None).unwrap(),
             Config {
                 provider: Provider::PlusVibe,
-                polish: true
+                polish: PolishMode::Auto,
+            }
+        );
+        assert_eq!(
+            config_at(&f.path(), Some("local"), Some("1")).unwrap(),
+            Config {
+                provider: Provider::Local,
+                polish: PolishMode::Always,
             }
         );
         assert_eq!(
             config_at(&f.path(), Some("openrouter"), Some("0")).unwrap(),
             Config {
                 provider: Provider::OpenRouter,
-                polish: false
+                polish: PolishMode::Off,
             }
         );
         assert!(config_at(&f.path(), Some("typo"), None).is_err());
         assert!(config_at(&f.path(), None, Some("yes")).is_err());
         Config {
             provider: Provider::Auto,
-            polish: false,
+            polish: PolishMode::Off,
         }
         .save(&f.path())
         .unwrap();
@@ -244,28 +299,48 @@ mod tests {
     }
 
     #[test]
-    fn invalid_files_fail_explicitly_and_are_not_rewritten_or_silently_ignored() {
+    fn legacy_bool_polish_and_invalid_files_are_handled_correctly() {
         let f = Fixture::new();
         fs::create_dir(&f.0).unwrap();
+        // Legacy provider-only file -> PolishMode::Off
         fs::write(f.path(), br#"{"version":1,"provider":"plusvibe"}"#).unwrap();
-        assert!(
-            !Config::load(&f.path()).unwrap().polish,
-            "Older provider-only settings must remain valid"
+        assert_eq!(Config::load(&f.path()).unwrap().polish, PolishMode::Off);
+        // Legacy boolean true/false -> Always / Off
+        fs::write(
+            f.path(),
+            br#"{"version":1,"provider":"auto","polish":true}"#,
+        )
+        .unwrap();
+        assert_eq!(Config::load(&f.path()).unwrap().polish, PolishMode::Always);
+        fs::write(
+            f.path(),
+            br#"{"version":1,"provider":"local","polish":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&f.path()).unwrap(),
+            Config {
+                provider: Provider::Local,
+                polish: PolishMode::Off,
+            }
         );
         for bytes in [
             b"{partial".as_slice(),
             br#"{"version":2,"provider":"auto"}"#,
             br#"{"version":1,"provider":"typo"}"#,
+            br#"{"version":1,"provider":"auto","polish":"maybe"}"#,
             br#"{"version":1,"provider":"auto","api_key":"do-not-store"}"#,
         ] {
             fs::write(f.path(), bytes).unwrap();
             assert!(config_at(&f.path(), None, None).is_err());
             assert_eq!(fs::read(f.path()).unwrap(), bytes);
             assert_eq!(
-                config_at(&f.path(), Some("plusvibe"), Some("0"))
-                    .unwrap()
-                    .provider,
-                Provider::PlusVibe
+                config_at(&f.path(), Some("plusvibe"), Some("auto"))
+                    .unwrap(),
+                Config {
+                    provider: Provider::PlusVibe,
+                    polish: PolishMode::Auto,
+                }
             );
         }
         fs::write(f.path(), vec![b' '; MAX_BYTES as usize + 1]).unwrap();

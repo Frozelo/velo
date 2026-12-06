@@ -19,14 +19,14 @@ const EDIT_INSTRUCTION: &str = "Ты редактор распознанной �
 #[derive(Clone, Copy)]
 enum Operation<'a> {
     Transcribe { wav: &'a [u8], allow_empty: bool },
-    Edit(&'a str),
+    Edit { text: &'a str, terms: &'a [String] },
 }
 
 impl Operation<'_> {
     fn budget(self) -> Duration {
         match self {
             Self::Transcribe { .. } => BUDGET,
-            Self::Edit(_) => Duration::from_secs(8),
+            Self::Edit { .. } => Duration::from_secs(8),
         }
     }
 
@@ -34,10 +34,21 @@ impl Operation<'_> {
         let (variable, default) = match (self, index) {
             (Self::Transcribe { .. }, 0) => ("VOICE_MODEL", "openai/whisper-large-v3-turbo"),
             (Self::Transcribe { .. }, _) => ("VELO_PLUSVIBE_STT_MODEL", "whisper-large-v3-turbo"),
-            (Self::Edit(_), 0) => ("VELO_EDITOR_MODEL", "google/gemini-3.1-flash-lite"),
-            (Self::Edit(_), _) => ("VELO_PLUSVIBE_EDITOR_MODEL", "gemini-3.1-flash-lite"),
+            (Self::Edit { .. }, 0) => ("VELO_EDITOR_MODEL", "google/gemini-3.1-flash-lite"),
+            (Self::Edit { .. }, _) => ("VELO_PLUSVIBE_EDITOR_MODEL", "gemini-3.1-flash-lite"),
         };
         env::var(variable).unwrap_or_else(|_| default.into())
+    }
+}
+
+fn edit_system_prompt(terms: &[String]) -> String {
+    if terms.is_empty() {
+        EDIT_INSTRUCTION.to_string()
+    } else {
+        format!(
+            "{EDIT_INSTRUCTION} Предпочитаемое написание терминов: {}.",
+            terms.join(", ")
+        )
     }
 }
 
@@ -213,7 +224,16 @@ impl Api {
     }
 
     pub fn polish(&mut self, text: &str, cancel: &AtomicBool) -> Result<Transcript> {
-        self.request(Operation::Edit(text), cancel)
+        self.polish_with_terms(text, &[], cancel)
+    }
+
+    pub fn polish_with_terms(
+        &mut self,
+        text: &str,
+        terms: &[String],
+        cancel: &AtomicBool,
+    ) -> Result<Transcript> {
+        self.request(Operation::Edit { text, terms }, cancel)
     }
 
     fn resolve_local_stt(&self) -> Option<(String, String)> {
@@ -329,6 +349,20 @@ impl Api {
 
     fn request(&mut self, operation: Operation<'_>, cancel: &AtomicBool) -> Result<Transcript> {
         self.attempts.clear();
+        if self.mode == Provider::Local {
+            return match operation {
+                Operation::Transcribe { wav, allow_empty } => {
+                    let Some((local_base, local_model)) = self.resolve_local_stt() else {
+                        bail!("Local STT daemon is not running");
+                    };
+                    self.try_local_transcribe(wav, allow_empty, &local_base, &local_model, cancel)?
+                        .ok_or_else(|| anyhow::anyhow!("Local STT request failed"))
+                }
+                Operation::Edit { .. } => {
+                    bail!("Локальный режим отключён для облачной редактуры")
+                }
+            };
+        }
         if let Operation::Transcribe { wav, allow_empty } = operation
             && self.mode == Provider::Auto
             && !self.local_retry.is_some_and(|at| Instant::now() < at)
@@ -342,7 +376,7 @@ impl Api {
         let budget = operation.budget();
         let max_attempts = match operation {
             Operation::Transcribe { .. } => MAX_ATTEMPTS,
-            Operation::Edit(_) => 1,
+            Operation::Edit { .. } => 1,
         };
         let mut failure = "No key for selected provider".to_string();
         let skip_primary =
@@ -373,9 +407,21 @@ impl Api {
                         let form = multipart::Form::new().text("model", model.clone()).text("language", "ru").part("file", part);
                         self.client.post(format!("{}/audio/transcriptions", self.bases[index])).multipart(form)
                     }
-                    Operation::Edit(text) => self.client.post(format!("{}/chat/completions", self.bases[index]))
-                        .json(&json!({"model":model,"messages":[{"role":"system","content":EDIT_INSTRUCTION},
-                            {"role":"user","content":text}],"temperature":0.1,"max_tokens":4096})),
+                    Operation::Edit { text, terms } => {
+                        let system = edit_system_prompt(terms);
+                        let max_tokens = (text.chars().count() * 2).clamp(512, 4096);
+                        self.client
+                            .post(format!("{}/chat/completions", self.bases[index]))
+                            .json(&json!({
+                                "model": model,
+                                "messages": [
+                                    {"role": "system", "content": system},
+                                    {"role": "user", "content": text}
+                                ],
+                                "temperature": 0.1,
+                                "max_tokens": max_tokens
+                            }))
+                    }
                 };
                 let response = request
                     .bearer_auth(&self.keys[index])
@@ -395,7 +441,7 @@ impl Api {
                                 Ok(data) => {
                                     let text = match operation {
                                         Operation::Transcribe { .. } => data["text"].as_str(),
-                                        Operation::Edit(_) => {
+                                        Operation::Edit { .. } => {
                                             data["choices"][0]["message"]["content"].as_str()
                                         }
                                     }
@@ -409,7 +455,7 @@ impl Api {
                                             ..
                                         }
                                     );
-                                    let incomplete = matches!(operation, Operation::Edit(_))
+                                    let incomplete = matches!(operation, Operation::Edit { .. })
                                         && data["choices"][0]["finish_reason"].as_str()
                                             != Some("stop");
                                     let mut usage =
@@ -1122,5 +1168,83 @@ mod tests {
         assert!(api.local_retry.is_none());
         let route = server.join().unwrap();
         assert!(route.contains("/local/audio/transcriptions"));
+    }
+
+    #[test]
+    fn editor_prompt_includes_glossary_terms_and_local_mode_blocks_cloud() {
+        use std::{
+            io::{BufRead, Read, Write},
+            net::TcpListener,
+            sync::atomic::AtomicBool,
+            thread,
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut length = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if line.to_ascii_lowercase().starts_with("content-length:") {
+                    length = line
+                        .split(':')
+                        .nth(1)
+                        .unwrap()
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let resp = r#"{"choices":[{"message":{"content":"Ок."},"finish_reason":"stop"}],"usage":{"cost":0.0001}}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                resp.len()
+            )
+            .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        });
+        let mut api = super::Api {
+            client: reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+            keys: ["or-key".into(), String::new()],
+            bases: [base.clone(), String::new()],
+            mode: crate::settings::Provider::OpenRouter,
+            primary_retry: None,
+            local_retry: None,
+            local_override: None,
+            allow_local_autodiscovery: false,
+            attempts: Vec::new(),
+        };
+        let terms = vec!["Antigravity".to_string(), "Niri".to_string()];
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            api.polish_with_terms("ок", &terms, &cancel).unwrap().text,
+            "Ок."
+        );
+        let payload = server.join().unwrap();
+        let sys_prompt = payload["messages"][0]["content"].as_str().unwrap();
+        assert!(sys_prompt.contains("Antigravity"));
+        assert!(sys_prompt.contains("Niri"));
+
+        // Local-only mode never falls back to cloud for STT or edit.
+        api.set_provider(crate::settings::Provider::Local);
+        assert!(api.transcribe(b"wav", &cancel).is_err());
+        assert!(api.polish_with_terms("ок", &terms, &cancel).is_err());
     }
 }

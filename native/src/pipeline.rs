@@ -5,7 +5,7 @@
 //! single background worker (preventing overlapping API calls), handles silent tails,
 //! trivial presses, key-release click tails, and `full.wav` fallback.
 
-use crate::{audio, segmenter, sessions};
+use crate::{audio, segmenter, sessions, text_post};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
@@ -75,12 +75,7 @@ enum ChunkResult {
 }
 
 fn join_raw_parts(parts: &[String]) -> String {
-    parts
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    text_post::join_chunks(parts)
 }
 
 fn process_chunk<F>(

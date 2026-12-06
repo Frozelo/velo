@@ -1,4 +1,4 @@
-use crate::{api, audio, polish, sessions, settings};
+use crate::{api, audio, polish, sessions, settings, text_post};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
@@ -29,18 +29,29 @@ pub fn run(session: &Path, cancel: &AtomicBool) -> Result<Outcome> {
     })?;
     if outcome == Outcome::Recovered
         && let Some((config, mut api)) = context
-        && config.polish
         && !cancel.load(Ordering::Relaxed)
     {
-        // Live capture keeps this lock for the entire pipeline. Recovery's STT
-        // lock ended above, so reacquire it before publishing the edited text.
-        match sessions::lock(session) {
-            Ok(_lock) => {
-                if let Err(error) = polish::apply(session, &mut api, cancel) {
-                    eprintln!("Velo editor: {error}");
+        let glossary = text_post::load_glossary(None);
+        let should_polish = match config.polish {
+            settings::PolishMode::Off => false,
+            settings::PolishMode::Always => true,
+            settings::PolishMode::Auto => sessions::saved_raw_text(session)
+                .ok()
+                .is_some_and(|raw| text_post::needs_polish(&raw, &glossary, 20).0),
+        };
+        if should_polish {
+            // Live capture keeps this lock for the entire pipeline. Recovery's STT
+            // lock ended above, so reacquire it before publishing the edited text.
+            match sessions::lock(session) {
+                Ok(_lock) => {
+                    if let Err(error) =
+                        polish::apply_with_glossary(session, &mut api, &glossary, cancel)
+                    {
+                        eprintln!("Velo editor: {error}");
+                    }
                 }
+                Err(error) => eprintln!("Velo editor: {error}"),
             }
-            Err(error) => eprintln!("Velo editor: {error}"),
         }
     }
     Ok(outcome)

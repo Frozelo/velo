@@ -1,4 +1,4 @@
-use crate::{api, sessions};
+use crate::{api, sessions, text_post};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{
@@ -9,9 +9,21 @@ use std::{
 };
 
 /// Caller holds the session lock. The original result is always preserved.
+#[allow(dead_code)]
 pub fn apply(session: &Path, api: &mut api::Api, cancel: &AtomicBool) -> Result<()> {
+    apply_with_glossary(session, api, &text_post::Glossary::default(), cancel)
+}
+
+/// Caller holds the session lock. Passes glossary terms as spelling hints to the editor.
+pub fn apply_with_glossary(
+    session: &Path,
+    api: &mut api::Api,
+    glossary: &text_post::Glossary,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let terms = text_post::glossary_terms(glossary);
     run_with(session, cancel, |text, cancel, attempts| {
-        let result = api.polish(text, cancel);
+        let result = api.polish_with_terms(text, &terms, cancel);
         *attempts = api.attempts.clone();
         result
     })

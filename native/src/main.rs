@@ -9,6 +9,7 @@ mod segmenter;
 mod sessions;
 mod settings;
 mod settings_ui;
+mod text_post;
 mod ui;
 
 use anyhow::{Context, Result, bail};
@@ -211,8 +212,19 @@ fn run_session_job(
         report["model"] = serde_json::json!(transcribed.model);
         report["stage"] = serde_json::json!("delivery");
 
+        let glossary = text_post::load_glossary(None);
+        let cleaned_text = text_post::clean(&transcribed.text, &glossary);
+        if cleaned_text.is_empty() {
+            if transcribed.total_bytes < segmenter::RATE * 2 {
+                saved_session.take();
+                sessions::discard(&session);
+                return Ok(Some(Phase::Idle));
+            }
+            bail!("Сервис вернул пустой текст.");
+        }
+
         let result_json = serde_json::json!({
-            "text": transcribed.text,
+            "text": cleaned_text,
             "provider": transcribed.provider,
             "model": transcribed.model,
             "usage": transcribed.usage,
@@ -220,7 +232,20 @@ fn run_session_job(
         sessions::atomic_json(&session.join("result.json"), &result_json, true)?;
         sessions::remove_audio_files(&session);
 
-        if config.polish && !cancel.load(Ordering::Relaxed) {
+        let (run_polish, mut edit_status, edit_reason) = match config.polish {
+            settings::PolishMode::Off => (false, "disabled", None),
+            settings::PolishMode::Always => (true, "pending", Some("always")),
+            settings::PolishMode::Auto => {
+                let (needed, reason) = text_post::needs_polish(&cleaned_text, &glossary, 20);
+                if needed {
+                    (true, "pending", Some(reason))
+                } else {
+                    (false, "skipped_auto", Some(reason))
+                }
+            }
+        };
+        report["edit_reason"] = serde_json::json!(edit_reason);
+        if run_polish && !cancel.load(Ordering::Relaxed) {
             report["stage"] = serde_json::json!("edit");
             let mut guard = api_state
                 .lock()
@@ -230,10 +255,15 @@ fn run_session_job(
             }
             let api = guard.as_mut().unwrap();
             api.set_provider(provider);
-            if let Err(error) = polish::apply(&session, api, &cancel) {
-                eprintln!("Velo editor: {error}");
+            match polish::apply_with_glossary(&session, api, &glossary, &cancel) {
+                Ok(()) => edit_status = "ok",
+                Err(error) => {
+                    eprintln!("Velo editor: {error}");
+                    edit_status = "failed";
+                }
             }
         }
+        report["edit_status"] = serde_json::json!(edit_status);
 
         let text = sessions::saved_text(&session)?;
         report["stage"] = serde_json::json!("delivery");
