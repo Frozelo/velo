@@ -2,17 +2,19 @@ use anyhow::{Context, Result, bail};
 use pipewire as pw;
 use pw::{properties::properties, spa};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
 
 pub const RATE: u32 = 16_000;
-const MAX_BYTES: usize = RATE as usize * 2 * 120;
+/// 10-minute cap keeps long hands-free dictations bounded without cutting off normal speech.
+const MAX_BYTES: usize = RATE as usize * 2 * 600;
 pub const MAX_WAV_BYTES: usize = MAX_BYTES + 44;
 
 /// Recovery accepts the exact bounded WAV format produced by native capture.
@@ -29,8 +31,14 @@ pub fn validate_wav(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Native PipeWire capture. Two-minute cap keeps this integration spike bounded.
-pub fn capture(stop: Arc<AtomicBool>, limit: Duration) -> Result<Vec<u8>> {
+/// Native PipeWire streaming capture into an `mpsc::Sender<Vec<u8>>`.
+/// Returns total PCM bytes captured; does not treat short recordings as errors so
+/// callers can silently discard trivial presses.
+pub fn capture_stream(
+    stop: Arc<AtomicBool>,
+    limit: Duration,
+    tx: mpsc::Sender<Vec<u8>>,
+) -> Result<usize> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -44,9 +52,11 @@ pub fn capture(stop: Arc<AtomicBool>, limit: Duration) -> Result<Vec<u8>> {
             *pw::keys::MEDIA_ROLE => "Communication",
         },
     )?;
-    let pcm = Rc::new(RefCell::new(Vec::with_capacity(RATE as usize * 2 * 10)));
+    let total = Rc::new(Cell::new(0usize));
+    let closed = Rc::new(Cell::new(false));
     let problem = Rc::new(RefCell::new(None::<String>));
-    let output = pcm.clone();
+    let captured_bytes = total.clone();
+    let receiver_closed = closed.clone();
     let failure = problem.clone();
     let format_failure = problem.clone();
     let _listener = stream
@@ -83,10 +93,16 @@ pub fn capture(stop: Arc<AtomicBool>, limit: Duration) -> Result<Vec<u8>> {
             let size = data.chunk().size() as usize;
             if let Some(bytes) = data.data() {
                 let end = offset.saturating_add(size).min(bytes.len());
-                if offset <= end {
-                    let mut pcm = output.borrow_mut();
-                    let count = (end - offset).min(MAX_BYTES.saturating_sub(pcm.len()));
-                    pcm.extend_from_slice(&bytes[offset..offset + count]);
+                if offset < end {
+                    let already = captured_bytes.get();
+                    let count = (end - offset).min(MAX_BYTES.saturating_sub(already));
+                    if count > 0 {
+                        if tx.send(bytes[offset..offset + count].to_vec()).is_ok() {
+                            captured_bytes.set(already + count);
+                        } else {
+                            receiver_closed.set(true);
+                        }
+                    }
                 }
             }
         })
@@ -115,8 +131,9 @@ pub fn capture(stop: Arc<AtomicBool>, limit: Duration) -> Result<Vec<u8>> {
     )?;
     let started = Instant::now();
     while !stop.load(Ordering::Relaxed)
+        && !closed.get()
         && started.elapsed() < limit
-        && pcm.borrow().len() < MAX_BYTES
+        && total.get() < MAX_BYTES
     {
         mainloop
             .loop_()
@@ -126,9 +143,24 @@ pub fn capture(stop: Arc<AtomicBool>, limit: Duration) -> Result<Vec<u8>> {
         }
     }
     stream.disconnect()?;
-    let mut result = std::mem::take(&mut *pcm.borrow_mut());
+    Ok(total.get())
+}
+
+/// Native PipeWire capture into a single buffer (used by `--capture-test`).
+pub fn capture(stop: Arc<AtomicBool>, limit: Duration) -> Result<Vec<u8>> {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let collector = std::thread::spawn(move || {
+        let mut pcm = Vec::with_capacity(RATE as usize * 2 * 10);
+        while let Ok(chunk) = rx.recv() {
+            pcm.extend_from_slice(&chunk);
+        }
+        pcm
+    });
+    let capture_result = capture_stream(stop, limit, tx);
+    let mut result = collector.join().unwrap_or_default();
+    capture_result?;
     result.truncate(result.len() / 2 * 2);
-    if result.len() < RATE as usize / 5 {
+    if result.len() < crate::segmenter::MIN_SPEECH_BYTES {
         bail!("Recording too short or no microphone data")
     }
     Ok(result)

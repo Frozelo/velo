@@ -4,6 +4,7 @@ mod history;
 mod linux;
 mod polish;
 mod recovery;
+mod segmenter;
 mod sessions;
 mod settings;
 mod settings_ui;
@@ -223,14 +224,7 @@ fn main() -> Result<()> {
                 Duration::from_secs(seconds),
             )?;
             let n = pcm.len() / 2;
-            let rms = (pcm
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|p| f64::from(i16::from_le_bytes([p[0], p[1]])).powi(2))
-                .sum::<f64>()
-                / n as f64)
-                .sqrt();
+            let rms = segmenter::rms(&pcm);
             println!(
                 "Captured {:.2} seconds, mono S16LE, 16000 Hz; RMS {rms:.1}; audio discarded; no API requests",
                 n as f64 / 16000.0
