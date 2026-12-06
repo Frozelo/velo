@@ -32,6 +32,7 @@ use std::{
 pub enum Phase {
     Idle,
     Recording,
+    Locked,
     Processing,
     Ready,
     Error,
@@ -302,6 +303,9 @@ fn held() -> Result<()> {
         );
     }
     linux::check_input()?;
+    if let Err(err) = linux::warm_uinput() {
+        eprintln!("Velo native: uinput warmup deferred: {err}");
+    }
     let runtime =
         PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is required")?);
     let instance = OpenOptions::new()
@@ -324,35 +328,64 @@ fn held() -> Result<()> {
     let keyboard_events = events.clone();
     thread::spawn(move || {
         let mut active_stop: Option<Arc<AtomicBool>> = None;
-        let result = linux::listen(|down| {
-            if down {
-                if recording_slot
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    let id = next_id.fetch_add(1, Ordering::Relaxed);
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    active_stop = Some(stop.clone());
-                    let _ = keyboard_events.send(Event::StartRecording(SessionControl {
-                        id,
-                        stop: stop.clone(),
-                        cancel: cancel.clone(),
-                    }));
-                    let slot = recording_slot.clone();
-                    let api = api_state.clone();
-                    let delivery = delivery_lock.clone();
-                    let job_events = keyboard_events.clone();
-                    thread::spawn(move || {
-                        run_session_job(id, stop, cancel, slot, api, delivery, job_events);
+        let active_cancel: std::rc::Rc<std::cell::RefCell<Option<Arc<AtomicBool>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let cancel_for_check = active_cancel.clone();
+        let mut active_id: u64 = 0;
+        let slot_for_check = recording_slot.clone();
+        let result = linux::listen_controller(
+            move || {
+                slot_for_check.load(Ordering::Acquire)
+                    && !cancel_for_check
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Relaxed))
+            },
+            move |action| match action {
+                linux::HoldAction::Start => {
+                    if recording_slot
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let id = next_id.fetch_add(1, Ordering::Relaxed);
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        active_id = id;
+                        active_stop = Some(stop.clone());
+                        *active_cancel.borrow_mut() = Some(cancel.clone());
+                        let _ = keyboard_events.send(Event::StartRecording(SessionControl {
+                            id,
+                            stop: stop.clone(),
+                            cancel: cancel.clone(),
+                        }));
+                        let slot = recording_slot.clone();
+                        let api = api_state.clone();
+                        let delivery = delivery_lock.clone();
+                        let job_events = keyboard_events.clone();
+                        thread::spawn(move || {
+                            run_session_job(id, stop, cancel, slot, api, delivery, job_events);
+                        });
+                    }
+                }
+                linux::HoldAction::Locked => {
+                    eprintln!(
+                        "Velo native: hands-free mode active (press Right Cmd again to stop)"
+                    );
+                    let _ = keyboard_events.send(Event::Phase {
+                        id: active_id,
+                        phase: Phase::Locked,
                     });
                 }
-            } else if let Some(stop) = active_stop.take() {
-                stop.store(true, Ordering::Relaxed);
-            }
-        });
+                linux::HoldAction::Stop => {
+                    if let Some(stop) = active_stop.take() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    *active_cancel.borrow_mut() = None;
+                }
+            },
+        );
         if let Err(error) = result {
-            let _ = keyboard_events.send(Event::Error {
+            let _ = events.send(Event::Error {
                 id: None,
                 message: format!("Keyboard: {error:#}"),
             });

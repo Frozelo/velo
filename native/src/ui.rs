@@ -40,6 +40,8 @@ pub fn run(receiver: Receiver<Event>, demo: bool) {
             let phase = draw_phase.get();
             if phase == Phase::Error {
                 cr.set_source_rgb(0.90, 0.43, 0.39);
+            } else if phase == Phase::Locked {
+                cr.set_source_rgb(0.38, 0.72, 0.96);
             } else {
                 cr.set_source_rgb(0.68, 0.69, 0.72);
             }
@@ -47,7 +49,7 @@ pub fn run(receiver: Receiver<Event>, demo: bool) {
             cr.set_line_cap(gtk::cairo::LineCap::Round);
             for i in 0..5 {
                 let amplitude = match phase {
-                    Phase::Recording => 9.0,
+                    Phase::Recording | Phase::Locked => 9.0,
                     Phase::Processing => 4.0,
                     _ => 0.0,
                 };
@@ -116,6 +118,11 @@ pub fn run(receiver: Receiver<Event>, demo: bool) {
                         }
                         phase.set(next);
                         match next {
+                            Phase::Locked => {
+                                timer_window.set_tooltip_text(Some(
+                                    "Режим свободных рук — нажми Right Cmd ещё раз, чтобы закончить",
+                                ));
+                            }
                             Phase::Idle => {
                                 *control_ref.borrow_mut() = None;
                                 timer_window.set_visible(false);
