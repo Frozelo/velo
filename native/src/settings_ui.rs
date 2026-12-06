@@ -47,6 +47,7 @@ impl Form {
             } else {
                 saved.polish
             },
+            capsule_position: saved.capsule_position,
         }
     }
 

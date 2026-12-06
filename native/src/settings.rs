@@ -104,9 +104,128 @@ impl PolishMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CapsulePosition {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    LeftCenter,
+    RightCenter,
+    BottomLeft,
+    #[default]
+    BottomCenter,
+    BottomRight,
+}
+
+impl CapsulePosition {
+    #[allow(dead_code)]
+    pub const ALL: [Self; 8] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::LeftCenter,
+        Self::RightCenter,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopCenter => "top-center",
+            Self::TopRight => "top-right",
+            Self::LeftCenter => "left-center",
+            Self::RightCenter => "right-center",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomCenter => "bottom-center",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "top-left" => Ok(Self::TopLeft),
+            "top-center" | "top" => Ok(Self::TopCenter),
+            "top-right" => Ok(Self::TopRight),
+            "left-center" | "left" => Ok(Self::LeftCenter),
+            "right-center" | "right" => Ok(Self::RightCenter),
+            "bottom-left" => Ok(Self::BottomLeft),
+            "bottom-center" | "bottom" => Ok(Self::BottomCenter),
+            "bottom-right" => Ok(Self::BottomRight),
+            _ => bail!(
+                "Допустимые позиции капсулы: top-left, top-center, top-right, left-center, right-center, bottom-left, bottom-center, bottom-right"
+            ),
+        }
+    }
+
+    pub fn grid_coords(self) -> (i32, i32) {
+        match self {
+            Self::TopLeft => (0, 0),
+            Self::TopCenter => (1, 0),
+            Self::TopRight => (2, 0),
+            Self::LeftCenter => (0, 1),
+            Self::RightCenter => (2, 1),
+            Self::BottomLeft => (0, 2),
+            Self::BottomCenter => (1, 2),
+            Self::BottomRight => (2, 2),
+        }
+    }
+
+    pub fn from_grid_coords(col: i32, row: i32) -> Option<Self> {
+        match (col, row) {
+            (0, 0) => Some(Self::TopLeft),
+            (1, 0) => Some(Self::TopCenter),
+            (2, 0) => Some(Self::TopRight),
+            (0, 1) => Some(Self::LeftCenter),
+            (2, 1) => Some(Self::RightCenter),
+            (0, 2) => Some(Self::BottomLeft),
+            (1, 2) => Some(Self::BottomCenter),
+            (2, 2) => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    /// Move one step along the screen perimeter in the given drag direction `(dx, dy)`.
+    pub fn step_in_direction(self, dx: f64, dy: f64) -> Self {
+        let step_x = if dx > 0.0 {
+            1
+        } else if dx < 0.0 {
+            -1
+        } else {
+            0
+        };
+        let step_y = if dy > 0.0 {
+            1
+        } else if dy < 0.0 {
+            -1
+        } else {
+            0
+        };
+        // Ignore minor off-axis drift unless genuinely diagonal.
+        let (sx, sy) = if dx.abs() > dy.abs() * 2.0 {
+            (step_x, 0)
+        } else if dy.abs() > dx.abs() * 2.0 {
+            (0, step_y)
+        } else {
+            (step_x, step_y)
+        };
+        let (col, row) = self.grid_coords();
+        let mut next_col = (col + sx).clamp(0, 2);
+        let mut next_row = (row + sy).clamp(0, 2);
+        // Never land in the center (1, 1): jump across to the opposite edge instead.
+        if next_col == 1 && next_row == 1 {
+            next_col = (next_col + sx).clamp(0, 2);
+            next_row = (next_row + sy).clamp(0, 2);
+        }
+        Self::from_grid_coords(next_col, next_row).unwrap_or(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub provider: Provider,
     pub polish: PolishMode,
+    pub capsule_position: CapsulePosition,
 }
 
 pub fn path() -> Result<PathBuf> {
@@ -146,10 +265,9 @@ impl Config {
         if object.get("version").and_then(|v| v.as_u64()) != Some(1) {
             bail!("Неподдерживаемая версия настроек Velo");
         }
-        if object
-            .keys()
-            .any(|key| !["version", "provider", "polish"].contains(&key.as_str()))
-        {
+        if object.keys().any(|key| {
+            !["version", "provider", "polish", "capsule_position"].contains(&key.as_str())
+        }) {
             bail!("В настройках Velo есть неизвестные поля; файл оставлен без изменений");
         }
         let provider = Provider::parse(
@@ -162,7 +280,19 @@ impl Config {
             None => PolishMode::Off,
             Some(value) => PolishMode::parse_json(value)?,
         };
-        Ok(Self { provider, polish })
+        let capsule_position = match object.get("capsule_position") {
+            None => CapsulePosition::BottomCenter,
+            Some(value) => CapsulePosition::parse(
+                value
+                    .as_str()
+                    .context("Параметр capsule_position должен быть строкой")?,
+            )?,
+        };
+        Ok(Self {
+            provider,
+            polish,
+            capsule_position,
+        })
     }
 
     pub fn save(self, path: &Path) -> Result<()> {
@@ -175,6 +305,7 @@ impl Config {
                 "version": 1,
                 "provider": self.provider.as_str(),
                 "polish": self.polish.as_str(),
+                "capsule_position": self.capsule_position.as_str(),
             }),
             false,
         )
@@ -210,6 +341,29 @@ pub fn config_at(path: &Path, provider: Option<&str>, polish: Option<&str>) -> R
         config.polish = parse_polish(value)?;
     }
     Ok(config)
+}
+
+pub fn save_capsule_position(position: CapsulePosition) -> Result<()> {
+    let path = path()?;
+    let mut config = Config::load(&path)?;
+    if config.capsule_position != position {
+        config.capsule_position = position;
+        config.save(&path)?;
+    }
+    Ok(())
+}
+
+pub fn effective_capsule_position() -> CapsulePosition {
+    if let Ok(edge) = env::var("VELO_CAPSULE_EDGE")
+        && let Ok(pos) = CapsulePosition::parse(&edge)
+    {
+        return pos;
+    }
+    path()
+        .ok()
+        .and_then(|p| Config::load(&p).ok())
+        .map(|c| c.capsule_position)
+        .unwrap_or_default()
 }
 
 pub fn effective_config() -> Result<Config> {
@@ -254,6 +408,7 @@ mod tests {
         Config {
             provider: Provider::PlusVibe,
             polish: PolishMode::Auto,
+            capsule_position: CapsulePosition::BottomCenter,
         }
         .save(&f.path())
         .unwrap();
@@ -262,6 +417,7 @@ mod tests {
             Config {
                 provider: Provider::PlusVibe,
                 polish: PolishMode::Auto,
+                capsule_position: CapsulePosition::BottomCenter,
             }
         );
         assert_eq!(
@@ -269,6 +425,7 @@ mod tests {
             Config {
                 provider: Provider::Local,
                 polish: PolishMode::Always,
+                capsule_position: CapsulePosition::BottomCenter,
             }
         );
         assert_eq!(
@@ -276,6 +433,7 @@ mod tests {
             Config {
                 provider: Provider::OpenRouter,
                 polish: PolishMode::Off,
+                capsule_position: CapsulePosition::BottomCenter,
             }
         );
         assert!(config_at(&f.path(), Some("typo"), None).is_err());
@@ -283,6 +441,7 @@ mod tests {
         Config {
             provider: Provider::Auto,
             polish: PolishMode::Off,
+            capsule_position: CapsulePosition::BottomCenter,
         }
         .save(&f.path())
         .unwrap();
@@ -322,6 +481,7 @@ mod tests {
             Config {
                 provider: Provider::Local,
                 polish: PolishMode::Off,
+                capsule_position: CapsulePosition::BottomCenter,
             }
         );
         for bytes in [
@@ -329,6 +489,7 @@ mod tests {
             br#"{"version":2,"provider":"auto"}"#,
             br#"{"version":1,"provider":"typo"}"#,
             br#"{"version":1,"provider":"auto","polish":"maybe"}"#,
+            br#"{"version":1,"provider":"auto","capsule_position":"middle"}"#,
             br#"{"version":1,"provider":"auto","api_key":"do-not-store"}"#,
         ] {
             fs::write(f.path(), bytes).unwrap();
@@ -340,6 +501,7 @@ mod tests {
                 Config {
                     provider: Provider::PlusVibe,
                     polish: PolishMode::Auto,
+                    capsule_position: CapsulePosition::BottomCenter,
                 }
             );
         }
@@ -348,5 +510,36 @@ mod tests {
         fs::remove_file(f.path()).unwrap();
         std::os::unix::fs::symlink("missing", f.path()).unwrap();
         assert!(Config::load(&f.path()).is_err());
+    }
+
+    #[test]
+    fn capsule_position_steps_cleanly_around_screen_perimeter() {
+        assert_eq!(
+            CapsulePosition::BottomCenter.step_in_direction(-50.0, 0.0),
+            CapsulePosition::BottomLeft
+        );
+        assert_eq!(
+            CapsulePosition::BottomCenter.step_in_direction(50.0, 0.0),
+            CapsulePosition::BottomRight
+        );
+        assert_eq!(
+            CapsulePosition::BottomCenter.step_in_direction(0.0, -50.0),
+            CapsulePosition::TopCenter
+        );
+        assert_eq!(
+            CapsulePosition::BottomLeft.step_in_direction(0.0, -50.0),
+            CapsulePosition::LeftCenter
+        );
+        assert_eq!(
+            CapsulePosition::LeftCenter.step_in_direction(50.0, 0.0),
+            CapsulePosition::RightCenter
+        );
+        assert_eq!(
+            CapsulePosition::LeftCenter.step_in_direction(0.0, -50.0),
+            CapsulePosition::TopLeft
+        );
+        for pos in CapsulePosition::ALL {
+            assert_eq!(CapsulePosition::parse(pos.as_str()).unwrap(), pos);
+        }
     }
 }
