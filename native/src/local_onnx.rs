@@ -1,22 +1,130 @@
-//! Embedded GigaAM v3 (`gigaam-v3-e2e-rnnt`) DSP preprocessor and ONNX STT engine.
+//! Embedded GigaAM v3 (`gigaam-v3-e2e-rnnt`) DSP preprocessor and ONNX Runtime engine.
 //!
-//! Preprocessor matches `onnx_asr`'s `GigaamPreprocessorNumpy("gigaam_v3")` bit-for-bit
-//! on window & HTK mel filterbank (including PyTorch bfloat16 rounding) and `< 1e-5`
-//! max absolute error on full log-mel spectrograms.
+//! Runs completely in-process with zero Python dependency:
+//! - STFT/Mel preprocessor matching `onnx_asr`'s `GigaamPreprocessorNumpy("gigaam_v3")`
+//!   (periodic Hann + HTK 64-mel filterbank with PyTorch bfloat16 rounding).
+//! - ONNX Runtime (`ort`) CPU inference for `encoder`, `decoder`, and `joint` INT8 models
+//!   with RNNT greedy decoding (`max_tokens_per_step = 3`) and decoder-state caching on blanks.
+//! - Automatic splitting of audio > 18 s at the quietest 100 ms window in `[10 s, 18 s]`.
+//! - Lazy loading on first dictation and automatic RAM unload after 5 minutes of idle
+//!   (`VELO_LOCAL_STT_IDLE_SECONDS`, calling `libc::malloc_trim(0)`).
 
-use anyhow::{Result, bail};
+use crate::text_post;
+use anyhow::{Context, Result, bail};
+use ort::{environment::Environment, session::Session, value::TensorRef};
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
-use std::sync::Arc;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    thread,
+    time::{Duration, Instant},
+};
 
+pub const MODEL_NAME: &str = "gigaam-v3-e2e-rnnt";
 pub const SAMPLE_RATE: usize = 16_000;
 pub const N_FFT: usize = 320; // 20 ms
 pub const HOP_LENGTH: usize = 160; // 10 ms
 pub const N_FREQS: usize = N_FFT / 2 + 1; // 161
 pub const N_MELS: usize = 64;
+const PRED_HIDDEN: usize = 320;
+const ENC_DIM: usize = 768;
+const DEFAULT_MAX_TOKENS_PER_STEP: usize = 3;
 const CLAMP_MIN: f32 = 1e-9;
 const CLAMP_MAX: f32 = 1e9;
 const MIN_SEGMENT_SECONDS: usize = 10;
 const MAX_SEGMENT_SECONDS: usize = 18;
+const DEFAULT_IDLE_SECONDS: u64 = 300;
+
+const REQUIRED_FILES: [&str; 4] = [
+    "v3_e2e_rnnt_encoder.int8.onnx",
+    "v3_e2e_rnnt_decoder.int8.onnx",
+    "v3_e2e_rnnt_joint.int8.onnx",
+    "v3_e2e_rnnt_vocab.txt",
+];
+
+// ---------------------------------------------------------------------------
+// Model discovery & system helpers
+// ---------------------------------------------------------------------------
+
+fn dir_has_model(dir: &Path) -> bool {
+    dir.is_dir() && REQUIRED_FILES.iter().all(|f| dir.join(f).is_file())
+}
+
+/// Locate the cached GigaAM v3 INT8 ONNX model directory without touching the network.
+pub fn model_dir() -> Option<PathBuf> {
+    if let Ok(override_dir) = env::var("VELO_LOCAL_MODEL_DIR") {
+        let trimmed = override_dir.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "off" | "none" | "false"
+            )
+        {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        return dir_has_model(&path).then_some(path);
+    }
+
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+
+    // 1. Direct model directory (~/.local/share/velo/models/gigaam-v3-e2e-rnnt)
+    let direct = data_home.join("velo/models").join(MODEL_NAME);
+    if dir_has_model(&direct) {
+        return Some(direct);
+    }
+
+    // 2. HuggingFace cache snapshot populated by setup-local-stt.sh
+    let snapshots = data_home
+        .join("velo/local-stt/hf-cache/hub/models--istupakov--gigaam-v3-onnx/snapshots");
+    if let Ok(entries) = fs::read_dir(snapshots) {
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            if dir_has_model(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn rss_mib() -> f64 {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return 0.0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(kb) = rest.split_whitespace().next()
+            && let Ok(val) = kb.parse::<f64>()
+        {
+            return val / 1024.0;
+        }
+    }
+    0.0
+}
+
+fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+fn idle_timeout_from_env() -> Duration {
+    let secs = env::var("VELO_LOCAL_STT_IDLE_SECONDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_IDLE_SECONDS);
+    Duration::from_secs(secs)
+}
+
+// ---------------------------------------------------------------------------
+// DSP Preprocessor (STFT + HTK Mel filterbank with PyTorch bf16 parity)
+// ---------------------------------------------------------------------------
 
 /// IEEE-754 round-to-nearest-even `f32 -> bfloat16 -> f32` matching PyTorch export.
 fn to_bf16_f32(val: f32) -> f32 {
@@ -138,7 +246,6 @@ pub fn decode_wav_mono_f32(wav: &[u8]) -> Result<(Vec<f32>, u32)> {
             data_slice = Some(payload);
             break;
         }
-        // Chunks are word-aligned (padded to even byte boundary).
         pos = end + (size & 1);
     }
 
@@ -170,7 +277,6 @@ pub fn decode_wav_mono_f32(wav: &[u8]) -> Result<(Vec<f32>, u32)> {
 }
 
 /// Split audio longer than 18 s at the quietest 100 ms energy window in `[10 s, 18 s]`.
-/// Keeps GigaAM v3 within its ~20–25 s effective training window.
 pub fn split_long_audio(samples: &[f32], rate: usize) -> Vec<&[f32]> {
     let max_len = MAX_SEGMENT_SECONDS * rate;
     let min_len = MIN_SEGMENT_SECONDS * rate;
@@ -180,7 +286,7 @@ pub fn split_long_audio(samples: &[f32], rate: usize) -> Vec<&[f32]> {
     if samples.len() <= max_len {
         return vec![samples];
     }
-    let win = (rate / 10).max(1); // 100 ms energy window
+    let win = (rate / 10).max(1);
     let mut segments = Vec::new();
     let mut start = 0usize;
     let total = samples.len();
@@ -213,8 +319,7 @@ pub fn split_long_audio(samples: &[f32], rate: usize) -> Vec<&[f32]> {
     segments
 }
 
-/// Exact Rust equivalent of `onnx_asr`'s SentencePiece space post-processing:
-/// `re.sub(r"\A\s|\s\B|(\s)\b", lambda x: " " if x.group(1) else "", "".join(tokens))`
+/// Exact Rust equivalent of `onnx_asr`'s SentencePiece space post-processing.
 pub fn decode_tokens(vocab: &[String], ids: &[usize]) -> String {
     let mut raw = String::new();
     for &id in ids {
@@ -246,13 +351,387 @@ fn clean_sp_spaces(raw: &str) -> String {
     out
 }
 
+fn load_vocab(path: &Path) -> Result<(Vec<String>, usize)> {
+    let content = fs::read_to_string(path).context("Could not read GigaAM vocab file")?;
+    let mut pairs: Vec<(usize, String)> = Vec::new();
+    let mut blank_idx = None;
+    for line in content.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((token, id_str)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        let id: usize = id_str.parse().context("Invalid vocab token id")?;
+        let mapped = token.replace('\u{2581}', " ");
+        if mapped == "<blk>" {
+            blank_idx = Some(id);
+        }
+        pairs.push((id, mapped));
+    }
+    let max_id = pairs
+        .iter()
+        .map(|(id, _)| *id)
+        .max()
+        .context("Empty vocab file")?;
+    let mut vocab = vec![String::new(); max_id + 1];
+    for (id, tok) in pairs {
+        vocab[id] = tok;
+    }
+    let blank = blank_idx.context("Vocab missing <blk> token")?;
+    Ok((vocab, blank))
+}
+
+fn read_max_tokens_per_step(dir: &Path) -> usize {
+    fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["max_tokens_per_step"].as_u64())
+        .map(|n| (n as usize).max(1))
+        .unwrap_or(DEFAULT_MAX_TOKENS_PER_STEP)
+}
+
+// ---------------------------------------------------------------------------
+// ONNX Runtime GigaAM v3 RNNT engine with lazy load + idle unload
+// ---------------------------------------------------------------------------
+
+struct LoadedModel {
+    encoder: Session,
+    decoder: Session,
+    joint: Session,
+    vocab: Vec<String>,
+    blank_idx: usize,
+    max_tokens_per_step: usize,
+}
+
+fn ort_environment() -> Result<&'static Environment> {
+    static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+    match ENV.get_or_init(|| {
+        ort::init()
+            .with_name("velo-native")
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(env) => Ok(env),
+        Err(msg) => bail!("Failed to initialize ONNX Runtime environment: {msg}"),
+    }
+}
+
+fn build_session(env: &Environment, path: &Path, intra_threads: usize) -> Result<Session> {
+    Session::builder(env)
+        .map_err(|e| anyhow::anyhow!("ONNX session builder: {e}"))?
+        .with_intra_threads(intra_threads)
+        .map_err(|e| anyhow::anyhow!("ONNX intra_threads: {e}"))?
+        .with_inter_threads(1)
+        .map_err(|e| anyhow::anyhow!("ONNX inter_threads: {e}"))?
+        .commit_from_file(path)
+        .map_err(|e| anyhow::anyhow!("Load {}: {e}", path.display()))
+}
+
+impl LoadedModel {
+    fn load(dir: &Path) -> Result<Self> {
+        let env = ort_environment()?;
+        let enc_threads = thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 6))
+            .unwrap_or(4);
+        let encoder = build_session(env, &dir.join("v3_e2e_rnnt_encoder.int8.onnx"), enc_threads)?;
+        let decoder = build_session(env, &dir.join("v3_e2e_rnnt_decoder.int8.onnx"), 1)?;
+        let joint = build_session(env, &dir.join("v3_e2e_rnnt_joint.int8.onnx"), 1)?;
+        let (vocab, blank_idx) = load_vocab(&dir.join("v3_e2e_rnnt_vocab.txt"))?;
+        let max_tokens_per_step = read_max_tokens_per_step(dir);
+        Ok(Self {
+            encoder,
+            decoder,
+            joint,
+            vocab,
+            blank_idx,
+            max_tokens_per_step,
+        })
+    }
+
+    fn transcribe_segment(&mut self, pre: &GigaamPreprocessor, samples: &[f32]) -> Result<String> {
+        let (features, n_frames) = pre.extract(samples);
+        if n_frames == 0 {
+            return Ok(String::new());
+        }
+
+        // 1. Run encoder: audio_signal [1, 64, n_frames], length [1]
+        let length_arr = [n_frames as i64];
+        let enc_inputs = ort::inputs![
+            "audio_signal" => TensorRef::from_array_view(([1usize, N_MELS, n_frames], features.as_slice()))?,
+            "length" => TensorRef::from_array_view(([1usize], length_arr.as_slice()))?,
+        ];
+        let enc_outputs = self.encoder.run(enc_inputs)?;
+        let (enc_shape, enc_data) = enc_outputs["encoded"].try_extract_tensor::<f32>()?;
+        let (_, enc_len_data) = enc_outputs["encoded_len"].try_extract_tensor::<i32>()?;
+        if enc_shape.len() != 3 {
+            bail!("Unexpected encoder output rank: {}", enc_shape.len());
+        }
+        let enc_dim = enc_shape[1] as usize;
+        let t_dim = enc_shape[2] as usize;
+        let t_len = (enc_len_data.first().copied().unwrap_or(0).max(0) as usize).min(t_dim);
+        if enc_dim != ENC_DIM {
+            bail!("Unexpected encoder dim: {enc_dim} (expected {ENC_DIM})");
+        }
+        if t_len == 0 {
+            return Ok(String::new());
+        }
+
+        // Transpose [1, 768, T] -> contiguous [t][768] frames for fast joint lookup.
+        let mut enc_frames = vec![0.0f32; t_len * ENC_DIM];
+        for c in 0..ENC_DIM {
+            let src_row = c * t_dim;
+            for t in 0..t_len {
+                enc_frames[t * ENC_DIM + c] = enc_data[src_row + t];
+            }
+        }
+        drop(enc_outputs);
+
+        // 2. RNNT greedy decoding loop (exact parity with onnx_asr GigaamV2Rnnt)
+        let mut h = vec![0.0f32; PRED_HIDDEN];
+        let mut c = vec![0.0f32; PRED_HIDDEN];
+        // Cached `(dec_out, next_h, next_c)` reused across consecutive blank frames.
+        let mut cached_dec: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+        let mut tokens: Vec<usize> = Vec::new();
+        let mut t = 0usize;
+        let mut emitted = 0usize;
+
+        while t < t_len {
+            if cached_dec.is_none() {
+                let last_token = tokens.last().copied().unwrap_or(self.blank_idx) as i64;
+                let x_arr = [last_token];
+                let dec_inputs = ort::inputs![
+                    "x" => TensorRef::from_array_view(([1usize, 1], x_arr.as_slice()))?,
+                    "h.1" => TensorRef::from_array_view(([1usize, 1, PRED_HIDDEN], h.as_slice()))?,
+                    "c.1" => TensorRef::from_array_view(([1usize, 1, PRED_HIDDEN], c.as_slice()))?,
+                ];
+                let dec_outputs = self.decoder.run(dec_inputs)?;
+                let (_, dec_slice) = dec_outputs["dec"].try_extract_tensor::<f32>()?;
+                let (_, h_slice) = dec_outputs["h"].try_extract_tensor::<f32>()?;
+                let (_, c_slice) = dec_outputs["c"].try_extract_tensor::<f32>()?;
+                cached_dec = Some((dec_slice.to_vec(), h_slice.to_vec(), c_slice.to_vec()));
+            }
+
+            let (dec_out, _, _) = cached_dec.as_ref().unwrap();
+            let enc_frame = &enc_frames[t * ENC_DIM..(t + 1) * ENC_DIM];
+            let joint_inputs = ort::inputs![
+                "enc" => TensorRef::from_array_view(([1usize, ENC_DIM, 1], enc_frame))?,
+                "dec" => TensorRef::from_array_view(([1usize, PRED_HIDDEN, 1], dec_out.as_slice()))?,
+            ];
+            let joint_outputs = self.joint.run(joint_inputs)?;
+            let (_, logits) = joint_outputs["joint"].try_extract_tensor::<f32>()?;
+            let token = argmax(logits);
+            drop(joint_outputs);
+
+            if token != self.blank_idx {
+                let (_, next_h, next_c) = cached_dec.take().unwrap();
+                h = next_h;
+                c = next_c;
+                tokens.push(token);
+                emitted += 1;
+                if emitted >= self.max_tokens_per_step {
+                    t += 1;
+                    emitted = 0;
+                }
+            } else {
+                t += 1;
+                emitted = 0;
+            }
+        }
+
+        Ok(decode_tokens(&self.vocab, &tokens).trim().to_string())
+    }
+}
+
+fn argmax(slice: &[f32]) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in slice.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    best_idx
+}
+
+pub struct EmbeddedTranscript {
+    pub text: String,
+    pub audio_seconds: f64,
+    pub infer_seconds: f64,
+    pub segments: usize,
+    pub model: &'static str,
+}
+
+struct EngineState {
+    model_dir: PathBuf,
+    idle_timeout: Duration,
+    loaded: Option<LoadedModel>,
+    last_used: Option<Instant>,
+    watchdog_started: bool,
+    preprocessor: GigaamPreprocessor,
+}
+
+pub struct EmbeddedEngine {
+    state: Arc<Mutex<EngineState>>,
+}
+
+impl EmbeddedEngine {
+    pub fn with_dir(model_dir: PathBuf, idle_timeout: Duration) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(EngineState {
+                model_dir,
+                idle_timeout,
+                loaded: None,
+                last_used: None,
+                watchdog_started: false,
+                preprocessor: GigaamPreprocessor::new(),
+            })),
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.loaded.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn unload_now(&self) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        if guard.loaded.take().is_some() {
+            drop(guard);
+            trim_heap();
+            return true;
+        }
+        false
+    }
+
+    fn ensure_watchdog(state: &Arc<Mutex<EngineState>>, guard: &mut EngineState) {
+        if guard.watchdog_started || guard.idle_timeout.is_zero() {
+            return;
+        }
+        guard.watchdog_started = true;
+        let weak = Arc::downgrade(state);
+        let timeout = guard.idle_timeout;
+        let poll = (timeout / 4).clamp(Duration::from_millis(50), Duration::from_secs(15));
+        let _ = thread::Builder::new()
+            .name("velo-onnx-idle".into())
+            .spawn(move || {
+                loop {
+                    thread::sleep(poll);
+                    let Some(arc) = weak.upgrade() else {
+                        break;
+                    };
+                    let unloaded_after = {
+                        let Ok(mut guard) = arc.lock() else {
+                            break;
+                        };
+                        if guard.loaded.is_some()
+                            && guard
+                                .last_used
+                                .is_some_and(|last| last.elapsed() >= guard.idle_timeout)
+                        {
+                            let idle_secs = guard
+                                .last_used
+                                .map(|l| l.elapsed().as_secs())
+                                .unwrap_or(0);
+                            guard.loaded = None;
+                            Some(idle_secs)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(idle_secs) = unloaded_after {
+                        trim_heap();
+                        eprintln!(
+                            "Velo native ONNX: model unloaded after {idle_secs}s idle (rss={:.0} MiB)",
+                            rss_mib()
+                        );
+                    }
+                }
+            });
+    }
+
+    pub fn transcribe_wav(&self, wav: &[u8]) -> Result<EmbeddedTranscript> {
+        let (samples, rate) = decode_wav_mono_f32(wav)?;
+        if rate as usize != SAMPLE_RATE {
+            bail!("Unsupported WAV sample rate {rate} Hz (expected {SAMPLE_RATE} Hz)");
+        }
+        let audio_seconds = samples.len() as f64 / SAMPLE_RATE as f64;
+        if samples.len() < N_FFT {
+            return Ok(EmbeddedTranscript {
+                text: String::new(),
+                audio_seconds,
+                infer_seconds: 0.0,
+                segments: 0,
+                model: MODEL_NAME,
+            });
+        }
+
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Embedded ONNX engine lock poisoned"))?;
+        Self::ensure_watchdog(&self.state, &mut guard);
+        if guard.loaded.is_none() {
+            let load_start = Instant::now();
+            let model = LoadedModel::load(&guard.model_dir)?;
+            eprintln!(
+                "Velo native ONNX: loaded {MODEL_NAME} (int8) in {:.2}s (rss={:.0} MiB)",
+                load_start.elapsed().as_secs_f64(),
+                rss_mib()
+            );
+            guard.loaded = Some(model);
+        }
+
+        let infer_start = Instant::now();
+        let segments = split_long_audio(&samples, SAMPLE_RATE);
+        let seg_count = segments.len();
+        let EngineState {
+            loaded,
+            preprocessor,
+            last_used,
+            ..
+        } = &mut *guard;
+        let model = loaded.as_mut().unwrap();
+        let mut parts = Vec::with_capacity(seg_count);
+        for seg in segments {
+            let part = model.transcribe_segment(preprocessor, seg)?;
+            if !part.is_empty() {
+                parts.push(part);
+            }
+        }
+        *last_used = Some(Instant::now());
+        let infer_seconds = infer_start.elapsed().as_secs_f64();
+        let text = text_post::join_chunks(&parts);
+
+        Ok(EmbeddedTranscript {
+            text,
+            audio_seconds,
+            infer_seconds,
+            segments: seg_count,
+            model: MODEL_NAME,
+        })
+    }
+}
+
+/// Global lazy embedded engine (only instantiated when a local GigaAM model is present).
+pub fn global_engine() -> Option<&'static EmbeddedEngine> {
+    static ENGINE: OnceLock<Option<EmbeddedEngine>> = OnceLock::new();
+    ENGINE
+        .get_or_init(|| model_dir().map(|dir| EmbeddedEngine::with_dir(dir, idle_timeout_from_env())))
+        .as_ref()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn mel_spectrogram_matches_onnx_asr_gigaam_v3_within_1e_5() {
-        // Exact same deterministic 0.5s signal tested against GigaamPreprocessorNumpy("gigaam_v3").
         let wav: Vec<f32> = (0..8000)
             .map(|i| {
                 let t = i as f32 / 16000.0;
@@ -320,14 +799,16 @@ mod tests {
 
     #[test]
     fn split_long_audio_cuts_at_quietest_window_and_retains_all_samples() {
-        // 25s audio: speech everywhere except a 0.5s quiet gap at 14.0s..14.5s.
         let mut samples = vec![0.3f32; 25 * SAMPLE_RATE];
         for s in &mut samples[14 * SAMPLE_RATE..(14 * SAMPLE_RATE + SAMPLE_RATE / 2)] {
             *s = 0.0;
         }
         let segs = split_long_audio(&samples, SAMPLE_RATE);
         assert_eq!(segs.len(), 2);
-        assert!(segs[0].len() >= 14 * SAMPLE_RATE && segs[0].len() <= 14 * SAMPLE_RATE + SAMPLE_RATE / 2);
+        assert!(
+            segs[0].len() >= 14 * SAMPLE_RATE
+                && segs[0].len() <= 14 * SAMPLE_RATE + SAMPLE_RATE / 2
+        );
         assert_eq!(segs[0].len() + segs[1].len(), samples.len());
     }
 
@@ -343,5 +824,49 @@ mod tests {
         assert_eq!(samples.len(), 4);
         assert!((samples[1] - 0.5).abs() < 1e-6);
         assert!((samples[2] + 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decode_tokens_handles_sentencepiece_vocab() {
+        let vocab = vec![
+            "<unk>".into(),
+            ".".into(),
+            " Привет".into(),
+            " мир".into(),
+            "<blk>".into(),
+        ];
+        assert_eq!(decode_tokens(&vocab, &[2, 3, 1]), "Привет мир.");
+    }
+
+    #[test]
+    #[ignore = "loads cached 220 MB GigaAM v3 ONNX model and tests real inference + idle unload"]
+    fn cached_gigaam_v3_lazy_loads_infers_and_unloads_rss() {
+        let dir = model_dir().expect("GigaAM v3 ONNX cache not found");
+        let rss_before = rss_mib();
+        let engine = EmbeddedEngine::with_dir(dir, Duration::from_millis(200));
+        assert!(!engine.is_loaded());
+
+        // 1s silence WAV -> must load model cleanly and return empty text.
+        let wav = crate::audio::wav(&vec![0u8; 32_000]);
+        let res = engine.transcribe_wav(&wav).unwrap();
+        assert!(engine.is_loaded());
+        assert_eq!(res.text, "");
+        assert_eq!(res.segments, 1);
+        let rss_loaded = rss_mib();
+
+        // Wait for idle watchdog to unload and call malloc_trim(0).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while engine.is_loaded() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!engine.is_loaded(), "Idle watchdog failed to unload model");
+        let rss_unloaded = rss_mib();
+        eprintln!(
+            "RSS test: before={rss_before:.1} MiB, loaded={rss_loaded:.1} MiB, unloaded={rss_unloaded:.1} MiB"
+        );
+        assert!(
+            rss_unloaded < rss_loaded - 100.0,
+            "Expected >=100 MiB RSS drop after unload (loaded={rss_loaded:.1}, unloaded={rss_unloaded:.1})"
+        );
     }
 }
