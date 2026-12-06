@@ -473,9 +473,23 @@ fn main() -> Result<()> {
         Some("--doctor") => {
             linux::check_input()?;
             linux::doctor_environment();
-            match api::local_stt_status() {
-                Some((url, model)) => println!("Local STT: active ({url}, model={model})"),
-                None => println!("Local STT: not detected (will use cloud fallback)"),
+            match local_onnx::model_dir() {
+                Some(dir) => println!(
+                    "Local STT: embedded ONNX ready (model={}, dir={})",
+                    local_onnx::MODEL_NAME,
+                    dir.display()
+                ),
+                None => match api::local_stt_status() {
+                    Some((url, model)) => println!("Local STT: HTTP daemon ({url}, model={model})"),
+                    None => println!("Local STT: not detected (will use cloud fallback)"),
+                },
+            }
+            if let Some((url, _)) = api::local_stt_status()
+                && local_onnx::model_dir().is_some()
+            {
+                println!(
+                    "Legacy daemon: velo-local-stt HTTP ({url}) is running (optional — embedded ONNX is used directly)"
+                );
             }
             match settings::effective_config() {
                 Ok(cfg) => println!(
@@ -528,6 +542,26 @@ fn main() -> Result<()> {
                 n as f64 / 16000.0
             );
         }
+        Some("--transcribe-local") => {
+            let wav_path = args
+                .get(2)
+                .context("Usage: velo-native --transcribe-local <path.wav>")?;
+            let engine = local_onnx::global_engine().context(
+                "Cached GigaAM v3 ONNX model not found (run scripts/setup-local-stt.sh or set VELO_LOCAL_MODEL_DIR)",
+            )?;
+            let wav = std::fs::read(wav_path)
+                .with_context(|| format!("Could not read WAV file {wav_path}"))?;
+            let res = engine.transcribe_wav(&wav)?;
+            println!(
+                "model={} audio={:.2}s infer={:.3}s segments={} rss={:.0}MiB",
+                res.model,
+                res.audio_seconds,
+                res.infer_seconds,
+                res.segments,
+                local_onnx::rss_mib()
+            );
+            println!("{}", res.text);
+        }
         Some("--demo") => {
             let (_send, receiver) = mpsc::channel();
             ui::run(receiver, true);
@@ -547,7 +581,7 @@ fn main() -> Result<()> {
             }
         }
         _ => println!(
-            "Velo native\n  --doctor          input permissions\n  --capture-test 2  native microphone test, no API\n  --demo            capsule preview, no microphone or API\n  --hold            hold Right Cmd (keyd F24); release to transcribe and paste\n  --history         saved native dictations; view, copy or retry via API\n  --history-list    list session metadata in the terminal, no text or API\n  --settings        choose native dictation provider, no API requests"
+            "Velo native\n  --doctor                  input, Wayland, embedded ONNX, config & glossary checks\n  --capture-test 2          native microphone test, no API\n  --transcribe-local a.wav  offline GigaAM v3 ONNX test on a 16 kHz mono WAV\n  --demo                    capsule preview, no microphone or API\n  --hold                    hold or double-tap Right Cmd (keyd F24) to dictate and paste\n  --history                 saved native dictations; view, copy or retry via API\n  --history-list            list session metadata in the terminal, no text or API\n  --settings                choose native dictation provider and polish mode, no API requests"
         ),
     }
     Ok(())

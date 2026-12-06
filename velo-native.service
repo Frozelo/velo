@@ -1,7 +1,7 @@
 [Unit]
-Description=Velo native Rust dictation service (PipeWire, GTK4, double-tap hands-free)
-After=graphical-session.target pipewire.service wireplumber.service velo-local-stt.service
-Wants=pipewire.service velo-local-stt.service
+Description=Velo native Rust dictation service (PipeWire, GTK4, embedded GigaAM v3 ONNX)
+After=graphical-session.target pipewire.service wireplumber.service
+Wants=pipewire.service
 Conflicts=velo-hold.service
 
 [Service]

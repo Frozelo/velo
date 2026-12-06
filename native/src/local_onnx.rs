@@ -590,6 +590,7 @@ impl EmbeddedEngine {
         }
     }
 
+    #[cfg(test)]
     pub fn is_loaded(&self) -> bool {
         self.state
             .lock()
@@ -597,6 +598,7 @@ impl EmbeddedEngine {
             .unwrap_or(false)
     }
 
+    #[allow(dead_code)]
     pub fn unload_now(&self) -> bool {
         let Ok(mut guard) = self.state.lock() else {
             return false;

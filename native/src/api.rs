@@ -61,6 +61,7 @@ pub struct Api {
     local_retry: Option<Instant>,
     local_override: Option<(String, String)>,
     allow_local_autodiscovery: bool,
+    allow_embedded_onnx: bool,
     pub attempts: Vec<Value>,
 }
 
@@ -69,6 +70,20 @@ pub struct Transcript {
     pub usage: Value,
     pub provider: &'static str,
     pub model: String,
+}
+
+fn local_stt_disabled_by_env() -> bool {
+    env::var("VELO_LOCAL_STT_URL").ok().is_some_and(|raw| {
+        let cleaned = raw.trim().to_ascii_lowercase();
+        cleaned.is_empty() || matches!(cleaned.as_str(), "0" | "off" | "none" | "false")
+    })
+}
+
+fn explicit_local_stt_url() -> bool {
+    env::var("VELO_LOCAL_STT_URL").ok().is_some_and(|raw| {
+        let cleaned = raw.trim().to_ascii_lowercase();
+        !cleaned.is_empty() && !matches!(cleaned.as_str(), "0" | "off" | "none" | "false")
+    })
 }
 
 /// Read-only local STT daemon status for `--doctor` (never reads API keys).
@@ -176,8 +191,13 @@ impl Api {
             key("openrouter", "OPENROUTER_API_KEY"),
             key("plusvibe", "PLUSVIBE_API_KEY"),
         ];
-        if keys.iter().all(String::is_empty) && discover_local_stt().is_none() {
-            bail!("No API keys in Secret Service or environment (and no local STT daemon running)")
+        if keys.iter().all(String::is_empty)
+            && discover_local_stt().is_none()
+            && crate::local_onnx::model_dir().is_none()
+        {
+            bail!(
+                "No API keys in Secret Service or environment (and no local GigaAM ONNX model or STT daemon found)"
+            )
         }
         Ok(Self {
             client: Client::builder()
@@ -196,6 +216,7 @@ impl Api {
             local_retry: None,
             local_override: None,
             allow_local_autodiscovery: true,
+            allow_embedded_onnx: true,
             attempts: Vec::new(),
         })
     }
@@ -240,6 +261,77 @@ impl Api {
         cancel: &AtomicBool,
     ) -> Result<Transcript> {
         self.request(Operation::Edit { text, terms }, cancel)
+    }
+
+    fn try_embedded_transcribe(
+        &mut self,
+        wav: &[u8],
+        allow_empty: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Transcript>> {
+        if !self.allow_embedded_onnx
+            || self.local_override.is_some()
+            || local_stt_disabled_by_env()
+            || explicit_local_stt_url()
+        {
+            return Ok(None);
+        }
+        let Some(engine) = crate::local_onnx::global_engine() else {
+            return Ok(None);
+        };
+        check_cancel(cancel)?;
+        let attempt_start = Instant::now();
+        match engine.transcribe_wav(wav) {
+            Ok(res) => {
+                let usage = json!({
+                    "cost": 0.0,
+                    "model": res.model,
+                    "backend": "embedded_onnx",
+                    "audio_seconds": (res.audio_seconds * 1000.0).round() / 1000.0,
+                    "infer_seconds": (res.infer_seconds * 1000.0).round() / 1000.0,
+                    "segments": res.segments,
+                });
+                self.attempts.push(json!({
+                    "provider": "local",
+                    "backend": "embedded_onnx",
+                    "model": res.model,
+                    "attempt": 1,
+                    "http_status": Value::Null,
+                    "seconds": attempt_start.elapsed().as_secs_f64(),
+                    "error_kind": if res.text.is_empty() { "empty_transcript" } else { "none" },
+                    "usage": usage,
+                }));
+                if res.text.is_empty() && !allow_empty {
+                    if self.mode == Provider::Auto {
+                        eprintln!(
+                            "Velo native ONNX: returned empty text; falling back to cloud"
+                        );
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(Transcript {
+                    text: res.text,
+                    usage,
+                    provider: "local",
+                    model: res.model.to_string(),
+                }))
+            }
+            Err(err) => {
+                self.attempts.push(json!({
+                    "provider": "local",
+                    "backend": "embedded_onnx",
+                    "model": crate::local_onnx::MODEL_NAME,
+                    "attempt": 1,
+                    "http_status": Value::Null,
+                    "seconds": attempt_start.elapsed().as_secs_f64(),
+                    "error_kind": "embedded_onnx",
+                    "cost_unknown": false,
+                }));
+                eprintln!("Velo native ONNX: failed ({err}); falling back");
+                self.local_retry = Some(Instant::now() + Duration::from_secs(15));
+                Ok(None)
+            }
+        }
     }
 
     fn resolve_local_stt(&self) -> Option<(String, String)> {
@@ -356,27 +448,44 @@ impl Api {
     fn request(&mut self, operation: Operation<'_>, cancel: &AtomicBool) -> Result<Transcript> {
         self.attempts.clear();
         if self.mode == Provider::Local {
-            return match operation {
+            match operation {
                 Operation::Transcribe { wav, allow_empty } => {
-                    let Some((local_base, local_model)) = self.resolve_local_stt() else {
-                        bail!("Local STT daemon is not running");
-                    };
-                    self.try_local_transcribe(wav, allow_empty, &local_base, &local_model, cancel)?
-                        .ok_or_else(|| anyhow::anyhow!("Local STT request failed"))
+                    if let Some(transcript) =
+                        self.try_embedded_transcribe(wav, allow_empty, cancel)?
+                    {
+                        return Ok(transcript);
+                    }
+                    if let Some((local_base, local_model)) = self.resolve_local_stt() {
+                        return self
+                            .try_local_transcribe(
+                                wav,
+                                allow_empty,
+                                &local_base,
+                                &local_model,
+                                cancel,
+                            )?
+                            .ok_or_else(|| anyhow::anyhow!("Local STT request failed"));
+                    }
+                    bail!("No local GigaAM ONNX model or local STT daemon available")
                 }
                 Operation::Edit { .. } => {
                     bail!("Локальный режим отключён для облачной редактуры")
                 }
-            };
+            }
         }
         if let Operation::Transcribe { wav, allow_empty } = operation
             && self.mode == Provider::Auto
             && !self.local_retry.is_some_and(|at| Instant::now() < at)
-            && let Some((local_base, local_model)) = self.resolve_local_stt()
-            && let Some(transcript) =
-                self.try_local_transcribe(wav, allow_empty, &local_base, &local_model, cancel)?
         {
-            return Ok(transcript);
+            if let Some(transcript) = self.try_embedded_transcribe(wav, allow_empty, cancel)? {
+                return Ok(transcript);
+            }
+            if let Some((local_base, local_model)) = self.resolve_local_stt()
+                && let Some(transcript) =
+                    self.try_local_transcribe(wav, allow_empty, &local_base, &local_model, cancel)?
+            {
+                return Ok(transcript);
+            }
         }
         let started = Instant::now();
         let budget = operation.budget();
@@ -652,6 +761,7 @@ mod tests {
             local_retry: None,
             local_override: None,
             allow_local_autodiscovery: false,
+            allow_embedded_onnx: false,
             attempts: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
@@ -764,6 +874,7 @@ mod tests {
             local_retry: None,
             local_override: None,
             allow_local_autodiscovery: false,
+            allow_embedded_onnx: false,
             attempts: Vec::new(),
         };
         assert_eq!(
@@ -880,6 +991,7 @@ mod tests {
             local_retry: None,
             local_override: None,
             allow_local_autodiscovery: false,
+            allow_embedded_onnx: false,
             attempts: Vec::new(),
         };
         (api, server)
@@ -1015,6 +1127,7 @@ mod tests {
             local_retry: None,
             local_override: None,
             allow_local_autodiscovery: false,
+            allow_embedded_onnx: false,
             attempts: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
@@ -1088,6 +1201,7 @@ mod tests {
             local_retry: None,
             local_override: Some((format!("{base}/local"), "gigaam-v3-e2e-rnnt".into())),
             allow_local_autodiscovery: false,
+            allow_embedded_onnx: false,
             attempts: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
@@ -1164,6 +1278,7 @@ mod tests {
             local_retry: None,
             local_override: Some((format!("{base}/local"), "gigaam-v3-e2e-rnnt".into())),
             allow_local_autodiscovery: false,
+            allow_embedded_onnx: false,
             attempts: Vec::new(),
         };
         let resp = api
@@ -1235,6 +1350,7 @@ mod tests {
             local_retry: None,
             local_override: None,
             allow_local_autodiscovery: false,
+            allow_embedded_onnx: false,
             attempts: Vec::new(),
         };
         let terms = vec!["Antigravity".to_string(), "Niri".to_string()];
