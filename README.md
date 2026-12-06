@@ -115,12 +115,31 @@ systemctl --user enable --now velo-local-stt.service
 
 В режиме `VELO_PROVIDER=auto` (по умолчанию) и Python-версия, и `velo-native` автоматически обнаруживают запущенный локальный демон по маркеру `$XDG_RUNTIME_DIR/voice-dictation-UID/local-stt.json` и используют его первым (`cost = 0.0`). Если остановить `velo-local-stt.service`, клиенты автоматически переходят на OpenRouter/PlusVibe без перезапуска. Для полностью офлайн-режима можно задать `VELO_PROVIDER=local` и `VELO_POLISH=0`.
 
-## Нативный Rust-прототип
+## Нативный Rust-клиент (`velo-native`)
 
-Начат поэтапный перенос: код и инструкция в [native/README.md](native/README.md). Это отдельный проверяемый вариант системной интеграции, а не полная замена Python. По умолчанию продолжает работать прежний сервис.
+Нативный клиент в [native/](native/) реализует полный пайплайн диктовки на Rust:
+- потоковый захват PipeWire + `pause-v1` сегментация (чанки 4–7 с, последовательная отправка по мере готовности, пропуск тихих хвостов и случайных нажатий `< 0.2 с`, обработка клик-хвостов и `full.wav` fallback);
+- разделённые запись и доставка (можно сразу начинать следующую диктовку, не дожидаясь доставки предыдущей);
+- режим свободных рук по двойному нажатию Right Cmd (`VELO_TAP_MAX_MS=350`, `VELO_DOUBLE_TAP_MS=300`), persistent `uinput` для мгновенной вставки, автовосстановление `WAYLAND_DISPLAY`/`NIRI_SOCKET` и переподключение `keyd`;
+- локальная постобработка (`~/.config/velo/glossary.json`), режимы редактуры `off` / `auto` / `always` (`VELO_POLISH`) и провайдеры `auto` / `local` / `openrouter` / `plusvibe` (`VELO_PROVIDER`);
+- автоочистка старых сессий (> 24 ч), компактные тайминги в `~/.local/state/velo-native/timings.jsonl` (без текстов и секретов) и расширенная диагностика `velo-native --doctor`.
 
-История нативных диктовок: `native/target/release/velo-native --history`. Окно позволяет посмотреть и скопировать сохранённый текст без микрофона и API-запросов. Для сессии с аудио без текста доступно платное повторное распознавание кнопкой «Распознать снова». Историю Python пока не показывает.
+Сборка, проверка и переключение systemd-юнита с Python-слушателя (`velo-hold.service`) на `velo-native.service`:
 
-Выбор провайдера для Rust-версии: `native/target/release/velo-native --settings` или шестерёнка в истории. Настройки действуют со следующей записи без перезапуска; `VELO_PROVIDER` при запуске имеет приоритет. Конфигурация Python не меняется.
+```sh
+cargo build --release --manifest-path native/Cargo.toml
+native/target/release/velo-native --doctor
+cp velo-native.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user disable --now velo-hold.service
+systemctl --user enable --now velo-native.service
+```
 
-В этих же настройках можно включить «Расставлять пунктуацию». Это дополнительный платный запрос с сетевым бюджетом 8 секунд. При ошибке используется исходный текст; обе версии доступны в истории. По умолчанию редактура Rust-версии выключена; `VELO_POLISH=1`/`0` перекрывает настройку.
+Откат обратно на Python-версию при необходимости:
+
+```sh
+systemctl --user disable --now velo-native.service
+systemctl --user enable --now velo-hold.service
+```
+
+История нативных диктовок: `native/target/release/velo-native --history`. Настройки провайдера и режима редактуры: `native/target/release/velo-native --settings` или шестерёнка в окне истории. Настройки действуют со следующей записи без перезапуска; переменные окружения `VELO_PROVIDER` и `VELO_POLISH` имеют приоритет.

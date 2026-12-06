@@ -228,6 +228,7 @@ impl Api {
         )
     }
 
+    #[cfg(test)]
     pub fn polish(&mut self, text: &str, cancel: &AtomicBool) -> Result<Transcript> {
         self.polish_with_terms(text, &[], cancel)
     }
