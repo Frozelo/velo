@@ -6,7 +6,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -31,6 +31,16 @@ pub fn validate_wav(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Map raw S16LE RMS to a perceptually smooth `[0.0, 1.0]` voice level for the capsule UI.
+pub fn normalize_voice_level(rms: f64) -> f32 {
+    let floor = crate::segmenter::RMS_THRESHOLD;
+    if rms <= floor {
+        return 0.0;
+    }
+    let ceiling = 6000.0;
+    ((rms / floor).ln() / (ceiling / floor).ln()).clamp(0.0, 1.0) as f32
+}
+
 /// Native PipeWire streaming capture into an `mpsc::Sender<Vec<u8>>`.
 /// Returns total PCM bytes captured; does not treat short recordings as errors so
 /// callers can silently discard trivial presses.
@@ -38,6 +48,15 @@ pub fn capture_stream(
     stop: Arc<AtomicBool>,
     limit: Duration,
     tx: mpsc::Sender<Vec<u8>>,
+) -> Result<usize> {
+    capture_stream_with_level(stop, limit, tx, None)
+}
+
+pub fn capture_stream_with_level(
+    stop: Arc<AtomicBool>,
+    limit: Duration,
+    tx: mpsc::Sender<Vec<u8>>,
+    level: Option<Arc<AtomicU32>>,
 ) -> Result<usize> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
@@ -97,7 +116,12 @@ pub fn capture_stream(
                     let already = captured_bytes.get();
                     let count = (end - offset).min(MAX_BYTES.saturating_sub(already));
                     if count > 0 {
-                        if tx.send(bytes[offset..offset + count].to_vec()).is_ok() {
+                        let slice = &bytes[offset..offset + count];
+                        if let Some(level_atom) = &level {
+                            let norm = normalize_voice_level(crate::segmenter::rms(slice));
+                            level_atom.store(norm.to_bits(), Ordering::Relaxed);
+                        }
+                        if tx.send(slice.to_vec()).is_ok() {
                             captured_bytes.set(already + count);
                         } else {
                             receiver_closed.set(true);
@@ -194,5 +218,17 @@ mod tests {
         assert_eq!(&wav[..4], b"RIFF");
         assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 32000);
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16000);
+    }
+
+    #[test]
+    fn voice_level_normalization_is_silent_below_threshold_and_monotonic() {
+        assert_eq!(super::normalize_voice_level(0.0), 0.0);
+        assert_eq!(super::normalize_voice_level(30.0), 0.0);
+        let soft = super::normalize_voice_level(150.0);
+        let normal = super::normalize_voice_level(1200.0);
+        let loud = super::normalize_voice_level(8000.0);
+        assert!(soft > 0.0 && soft < normal);
+        assert!(normal < loud);
+        assert_eq!(loud, 1.0);
     }
 }

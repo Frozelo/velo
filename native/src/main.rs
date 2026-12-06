@@ -23,7 +23,7 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -44,6 +44,7 @@ pub struct SessionControl {
     pub id: u64,
     pub stop: Arc<AtomicBool>,
     pub cancel: Arc<AtomicBool>,
+    pub level: Arc<AtomicU32>,
 }
 
 pub enum Event {
@@ -84,6 +85,7 @@ fn run_session_job(
     id: u64,
     stop: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
+    level: Arc<AtomicU32>,
     recording_slot: Arc<AtomicBool>,
     api_state: Arc<Mutex<Option<api::Api>>>,
     delivery_lock: Arc<Mutex<()>>,
@@ -117,18 +119,26 @@ fn run_session_job(
         let started = Instant::now();
         let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<u8>>();
         let capture_stop = stop.clone();
+        let capture_level = level.clone();
         let capture_handle = thread::spawn(move || {
-            audio::capture_stream(capture_stop, Duration::from_secs(600), pcm_tx)
+            audio::capture_stream_with_level(
+                capture_stop,
+                Duration::from_secs(600),
+                pcm_tx,
+                Some(capture_level),
+            )
         });
 
         let api_for_chunks = api_state.clone();
         let events_for_stop = events.clone();
+        let level_for_stop = level.clone();
         let mut captured_at: Option<Instant> = None;
         let stream_result = pipeline::run_stream(
             &session,
             pcm_rx,
             cancel.clone(),
             || {
+                level_for_stop.store(0.0f32.to_bits(), Ordering::Relaxed);
                 slot_guard.release();
                 captured_at = Some(Instant::now());
                 let _ = events_for_stop.send(Event::RecordingStopped { id });
@@ -415,6 +425,7 @@ fn held() -> Result<()> {
                         let id = next_id.fetch_add(1, Ordering::Relaxed);
                         let stop = Arc::new(AtomicBool::new(false));
                         let cancel = Arc::new(AtomicBool::new(false));
+                        let level = Arc::new(AtomicU32::new(0.0f32.to_bits()));
                         active_id = id;
                         active_stop = Some(stop.clone());
                         *active_cancel.borrow_mut() = Some(cancel.clone());
@@ -422,13 +433,16 @@ fn held() -> Result<()> {
                             id,
                             stop: stop.clone(),
                             cancel: cancel.clone(),
+                            level: level.clone(),
                         }));
                         let slot = recording_slot.clone();
                         let api = api_state.clone();
                         let delivery = delivery_lock.clone();
                         let job_events = keyboard_events.clone();
                         thread::spawn(move || {
-                            run_session_job(id, stop, cancel, slot, api, delivery, job_events);
+                            run_session_job(
+                                id, stop, cancel, level, slot, api, delivery, job_events,
+                            );
                         });
                     }
                 }
@@ -523,7 +537,7 @@ fn main() -> Result<()> {
                 if hold_active { "active" } else { "inactive" }
             );
             println!(
-                "GTK4: compiled; PipeWire: native streaming backend; API keys are not read by doctor"
+                "GTK4: compiled (+ gtk4-layer-shell); PipeWire: native streaming backend; API keys are not read by doctor"
             );
         }
         Some("--capture-test") => {
