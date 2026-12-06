@@ -2,6 +2,7 @@ mod api;
 mod audio;
 mod history;
 mod linux;
+mod local_onnx;
 mod pipeline;
 mod polish;
 mod recovery;
