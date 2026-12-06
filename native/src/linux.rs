@@ -15,7 +15,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[allow(dead_code)]
 pub const DEFAULT_TAP_MAX_MS: u64 = 350;
+#[allow(dead_code)]
 pub const DEFAULT_DOUBLE_TAP_MS: u64 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,14 +52,18 @@ pub struct HoldController {
 
 impl HoldController {
     pub fn from_env() -> Self {
+        let saved = crate::settings::path()
+            .ok()
+            .and_then(|p| crate::settings::Config::load(&p).ok())
+            .unwrap_or_default();
         let tap_ms = env::var("VELO_TAP_MAX_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_TAP_MAX_MS);
+            .unwrap_or(saved.tap_max_ms);
         let double_ms = env::var("VELO_DOUBLE_TAP_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_DOUBLE_TAP_MS);
+            .unwrap_or(saved.double_tap_ms);
         Self::new(
             Duration::from_millis(tap_ms),
             Duration::from_millis(double_ms),

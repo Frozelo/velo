@@ -48,6 +48,9 @@ impl Form {
                 saved.polish
             },
             capsule_position: saved.capsule_position,
+            tap_max_ms: saved.tap_max_ms,
+            double_tap_ms: saved.double_tap_ms,
+            idle_unload_seconds: saved.idle_unload_seconds,
         }
     }
 
@@ -266,6 +269,7 @@ pub fn present(app: &gtk::Application, parent: Option<&gtk::ApplicationWindow>) 
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn run() -> Result<()> {
     // Resolve the config location before GTK activation. Opening settings
     // does not start a microphone or read API keys.

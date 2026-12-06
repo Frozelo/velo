@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Velo
+GenericName=Voice Dictation
+Comment=Нативный голосовой ввод на Rust + GigaAM v3 ONNX
+Exec=/home/ivan/Projects/voice-dictation/native/target/release/velo-native
+Icon=velo
+Terminal=false
+Categories=Utility;AudioVideo;
+Keywords=voice;dictation;stt;whisper;gigaam;speech;голос;диктовка;
+StartupWMClass=org.frozelo.Velo.App

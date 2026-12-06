@@ -143,4 +143,4 @@ systemctl --user disable --now velo-native.service
 systemctl --user enable --now velo-local-stt.service velo-hold.service
 ```
 
-История нативных диктовок: `native/target/release/velo-native --history`. Настройки провайдера и режима редактуры: `native/target/release/velo-native --settings` или шестерёнка в окне истории. Настройки действуют со следующей записи без перезапуска; переменные окружения `VELO_PROVIDER` и `VELO_POLISH` имеют приоритет.
+Десктопное приложение Velo (вкладки **Обзор**, **История** с поиском, **Словарь** для `~/.config/velo/glossary.json`, **Настройки**): запускается командой `native/target/release/velo-native` или из лаунчера приложений после установки [velo.desktop](velo.desktop) и [assets/velo.svg](assets/velo.svg) (`--history`, `--dictionary`, `--settings` открывают нужную вкладку сразу). Переменные окружения `VELO_PROVIDER` и `VELO_POLISH` имеют приоритет над файлом настроек.

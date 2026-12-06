@@ -1,4 +1,5 @@
 mod api;
+mod app_ui;
 mod audio;
 mod history;
 mod linux;
@@ -10,6 +11,7 @@ mod segmenter;
 mod sessions;
 mod settings;
 mod settings_ui;
+mod stats;
 mod text_post;
 mod ui;
 
@@ -581,8 +583,10 @@ fn main() -> Result<()> {
             ui::run(receiver, true);
         }
         Some("--hold") => held()?,
-        Some("--history") => history::run()?,
-        Some("--settings") => settings_ui::run()?,
+        None | Some("--app") => app_ui::run(None)?,
+        Some("--history") => app_ui::run(Some("history"))?,
+        Some("--dictionary") => app_ui::run(Some("dictionary"))?,
+        Some("--settings") => app_ui::run(Some("settings"))?,
         Some("--history-list") => {
             for entry in sessions::list(&sessions::root()?, sessions::HISTORY_LIMIT)? {
                 println!(
@@ -594,8 +598,8 @@ fn main() -> Result<()> {
                 );
             }
         }
-        _ => println!(
-            "Velo native\n  --doctor                  input, Wayland, embedded ONNX, config & glossary checks\n  --capture-test 2          native microphone test, no API\n  --transcribe-local a.wav  offline GigaAM v3 ONNX test on a 16 kHz mono WAV\n  --demo                    capsule preview, no microphone or API\n  --hold                    hold or double-tap Right Cmd (keyd F24) to dictate and paste\n  --history                 saved native dictations; view, copy or retry via API\n  --history-list            list session metadata in the terminal, no text or API\n  --settings                choose native dictation provider and polish mode, no API requests"
+        Some("--help" | "-h") | Some(_) => println!(
+            "Velo native\n  (no args) / --app         open Velo desktop application (Overview, History, Dictionary, Settings)\n  --hold                    run background push-to-talk / double-tap daemon with Wayland capsule\n  --history                 open desktop app on History tab\n  --dictionary              open desktop app on Dictionary (glossary) tab\n  --settings                open desktop app on Settings tab\n  --doctor                  input, Wayland, embedded ONNX, config & glossary checks\n  --capture-test 2          native microphone test, no API\n  --transcribe-local a.wav  offline GigaAM v3 ONNX test on a 16 kHz mono WAV\n  --demo                    floating capsule preview (draggable across screen edges)\n  --history-list            list session metadata in the terminal, no text or API"
         ),
     }
     Ok(())

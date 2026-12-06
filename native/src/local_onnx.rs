@@ -115,10 +115,15 @@ fn trim_heap() {
 }
 
 fn idle_timeout_from_env() -> Duration {
+    let saved = crate::settings::path()
+        .ok()
+        .and_then(|p| crate::settings::Config::load(&p).ok())
+        .map(|c| c.idle_unload_seconds)
+        .unwrap_or(DEFAULT_IDLE_SECONDS);
     let secs = env::var("VELO_LOCAL_STT_IDLE_SECONDS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_IDLE_SECONDS);
+        .unwrap_or(saved);
     Duration::from_secs(secs)
 }
 

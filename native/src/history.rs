@@ -529,6 +529,7 @@ fn build(app: &gtk::Application, root: &std::path::Path) -> (gtk::ApplicationWin
     (window, view)
 }
 
+#[allow(dead_code)]
 pub fn run() -> Result<()> {
     let root: PathBuf = sessions::root()?;
     let app = gtk::Application::builder()

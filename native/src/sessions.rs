@@ -90,6 +90,13 @@ pub fn discard(session: &Path) {
     let _ = fs::remove_dir_all(session);
 }
 
+/// Safely delete an unlocked session directory.
+pub fn delete_session(session: &Path) -> Result<()> {
+    let _guard = lock(session)?;
+    fs::remove_dir_all(session).context("Не удалось удалить сессию")?;
+    Ok(())
+}
+
 pub fn remove_audio_files(session: &Path) {
     for name in ["audio.pcm", "audio.wav", "full.wav"] {
         let _ = fs::remove_file(session.join(name));

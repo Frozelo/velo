@@ -3,8 +3,9 @@
 
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env, fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::SystemTime,
@@ -78,6 +79,43 @@ pub fn load_glossary(path: Option<&Path>) -> Glossary {
         });
     }
     data
+}
+
+/// Save user glossary atomically (`0o600`) and refresh the in-process mtime cache.
+pub fn save_glossary(path: Option<&Path>, glossary: &Glossary) -> anyhow::Result<()> {
+    let target = path
+        .map(Path::to_path_buf)
+        .or_else(default_glossary_path)
+        .ok_or_else(|| anyhow::anyhow!("Could not resolve glossary path"))?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut repl_map = BTreeMap::new();
+    for (src, dst) in &glossary.replacements {
+        let s = src.trim();
+        let d = dst.trim();
+        if !s.is_empty() && !d.is_empty() {
+            repl_map.insert(s.to_string(), d.to_string());
+        }
+    }
+    let mut seen_terms = HashSet::new();
+    let mut clean_terms = Vec::new();
+    for term in &glossary.terms {
+        let t = term.trim();
+        if !t.is_empty() && seen_terms.insert(t.to_lowercase()) {
+            clean_terms.push(t.to_string());
+        }
+    }
+    let payload = serde_json::json!({
+        "replacements": repl_map,
+        "terms": clean_terms,
+    });
+    crate::sessions::atomic_json(&target, &payload, false)?;
+    if let Ok(mut guard) = cache().lock() {
+        *guard = None;
+    }
+    Ok(())
 }
 
 fn parse_glossary(path: &Path) -> Option<Glossary> {
@@ -522,6 +560,15 @@ mod tests {
         .unwrap();
         let g2 = load_glossary(Some(&path));
         assert_eq!(clean("Запусти вело.", &g2), "Запусти Velo.");
+
+        // Round-trip save_glossary + reload.
+        let mut g3 = g2;
+        g3.replacements.push(("на раст".into(), "на Rust".into()));
+        g3.terms.push("PipeWire".into());
+        save_glossary(Some(&path), &g3).unwrap();
+        let g4 = load_glossary(Some(&path));
+        assert_eq!(clean("Переписали на раст.", &g4), "Переписали на Rust.");
+        assert!(g4.terms.contains(&"PipeWire".to_string()));
         let _ = fs::remove_dir_all(&dir);
     }
 

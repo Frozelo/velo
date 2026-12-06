@@ -221,11 +221,27 @@ impl CapsulePosition {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     pub provider: Provider,
     pub polish: PolishMode,
     pub capsule_position: CapsulePosition,
+    pub tap_max_ms: u64,
+    pub double_tap_ms: u64,
+    pub idle_unload_seconds: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            provider: Provider::default(),
+            polish: PolishMode::default(),
+            capsule_position: CapsulePosition::default(),
+            tap_max_ms: 350,
+            double_tap_ms: 300,
+            idle_unload_seconds: 300,
+        }
+    }
 }
 
 pub fn path() -> Result<PathBuf> {
@@ -266,10 +282,20 @@ impl Config {
             bail!("Неподдерживаемая версия настроек Velo");
         }
         if object.keys().any(|key| {
-            !["version", "provider", "polish", "capsule_position"].contains(&key.as_str())
+            ![
+                "version",
+                "provider",
+                "polish",
+                "capsule_position",
+                "tap_max_ms",
+                "double_tap_ms",
+                "idle_unload_seconds",
+            ]
+            .contains(&key.as_str())
         }) {
             bail!("В настройках Velo есть неизвестные поля; файл оставлен без изменений");
         }
+        let defaults = Self::default();
         let provider = Provider::parse(
             object
                 .get("provider")
@@ -281,17 +307,41 @@ impl Config {
             Some(value) => PolishMode::parse_json(value)?,
         };
         let capsule_position = match object.get("capsule_position") {
-            None => CapsulePosition::BottomCenter,
+            None => defaults.capsule_position,
             Some(value) => CapsulePosition::parse(
                 value
                     .as_str()
                     .context("Параметр capsule_position должен быть строкой")?,
             )?,
         };
+        let tap_max_ms = match object.get("tap_max_ms") {
+            None => defaults.tap_max_ms,
+            Some(value) => value
+                .as_u64()
+                .filter(|&v| (100..=1500).contains(&v))
+                .context("Параметр tap_max_ms должен быть числом от 100 до 1500")?,
+        };
+        let double_tap_ms = match object.get("double_tap_ms") {
+            None => defaults.double_tap_ms,
+            Some(value) => value
+                .as_u64()
+                .filter(|&v| v <= 1500)
+                .context("Параметр double_tap_ms должен быть числом от 0 до 1500")?,
+        };
+        let idle_unload_seconds = match object.get("idle_unload_seconds") {
+            None => defaults.idle_unload_seconds,
+            Some(value) => value
+                .as_u64()
+                .filter(|&v| v <= 86_400)
+                .context("Параметр idle_unload_seconds должен быть числом от 0 до 86400")?,
+        };
         Ok(Self {
             provider,
             polish,
             capsule_position,
+            tap_max_ms,
+            double_tap_ms,
+            idle_unload_seconds,
         })
     }
 
@@ -306,6 +356,9 @@ impl Config {
                 "provider": self.provider.as_str(),
                 "polish": self.polish.as_str(),
                 "capsule_position": self.capsule_position.as_str(),
+                "tap_max_ms": self.tap_max_ms,
+                "double_tap_ms": self.double_tap_ms,
+                "idle_unload_seconds": self.idle_unload_seconds,
             }),
             false,
         )
@@ -408,7 +461,7 @@ mod tests {
         Config {
             provider: Provider::PlusVibe,
             polish: PolishMode::Auto,
-            capsule_position: CapsulePosition::BottomCenter,
+            ..Config::default()
         }
         .save(&f.path())
         .unwrap();
@@ -417,7 +470,7 @@ mod tests {
             Config {
                 provider: Provider::PlusVibe,
                 polish: PolishMode::Auto,
-                capsule_position: CapsulePosition::BottomCenter,
+                ..Config::default()
             }
         );
         assert_eq!(
@@ -425,7 +478,7 @@ mod tests {
             Config {
                 provider: Provider::Local,
                 polish: PolishMode::Always,
-                capsule_position: CapsulePosition::BottomCenter,
+                ..Config::default()
             }
         );
         assert_eq!(
@@ -433,16 +486,12 @@ mod tests {
             Config {
                 provider: Provider::OpenRouter,
                 polish: PolishMode::Off,
-                capsule_position: CapsulePosition::BottomCenter,
+                ..Config::default()
             }
         );
         assert!(config_at(&f.path(), Some("typo"), None).is_err());
         assert!(config_at(&f.path(), None, Some("yes")).is_err());
-        Config {
-            provider: Provider::Auto,
-            polish: PolishMode::Off,
-            capsule_position: CapsulePosition::BottomCenter,
-        }
+        Config::default()
         .save(&f.path())
         .unwrap();
         assert_eq!(config_at(&f.path(), None, None).unwrap(), Config::default());
@@ -481,7 +530,7 @@ mod tests {
             Config {
                 provider: Provider::Local,
                 polish: PolishMode::Off,
-                capsule_position: CapsulePosition::BottomCenter,
+                ..Config::default()
             }
         );
         for bytes in [
@@ -501,7 +550,7 @@ mod tests {
                 Config {
                     provider: Provider::PlusVibe,
                     polish: PolishMode::Auto,
-                    capsule_position: CapsulePosition::BottomCenter,
+                    ..Config::default()
                 }
             );
         }
