@@ -18,22 +18,22 @@ const EDIT_INSTRUCTION: &str = "Ты редактор распознанной �
 
 #[derive(Clone, Copy)]
 enum Operation<'a> {
-    Transcribe(&'a [u8]),
+    Transcribe { wav: &'a [u8], allow_empty: bool },
     Edit(&'a str),
 }
 
 impl Operation<'_> {
     fn budget(self) -> Duration {
         match self {
-            Self::Transcribe(_) => BUDGET,
+            Self::Transcribe { .. } => BUDGET,
             Self::Edit(_) => Duration::from_secs(8),
         }
     }
 
     fn model(self, index: usize) -> String {
         let (variable, default) = match (self, index) {
-            (Self::Transcribe(_), 0) => ("VOICE_MODEL", "openai/whisper-large-v3-turbo"),
-            (Self::Transcribe(_), _) => ("VELO_PLUSVIBE_STT_MODEL", "whisper-large-v3-turbo"),
+            (Self::Transcribe { .. }, 0) => ("VOICE_MODEL", "openai/whisper-large-v3-turbo"),
+            (Self::Transcribe { .. }, _) => ("VELO_PLUSVIBE_STT_MODEL", "whisper-large-v3-turbo"),
             (Self::Edit(_), 0) => ("VELO_EDITOR_MODEL", "google/gemini-3.1-flash-lite"),
             (Self::Edit(_), _) => ("VELO_PLUSVIBE_EDITOR_MODEL", "gemini-3.1-flash-lite"),
         };
@@ -193,7 +193,23 @@ impl Api {
     }
 
     pub fn transcribe(&mut self, wav: &[u8], cancel: &AtomicBool) -> Result<Transcript> {
-        self.request(Operation::Transcribe(wav), cancel)
+        self.request(
+            Operation::Transcribe {
+                wav,
+                allow_empty: false,
+            },
+            cancel,
+        )
+    }
+
+    pub fn transcribe_chunk(&mut self, wav: &[u8], cancel: &AtomicBool) -> Result<Transcript> {
+        self.request(
+            Operation::Transcribe {
+                wav,
+                allow_empty: true,
+            },
+            cancel,
+        )
     }
 
     pub fn polish(&mut self, text: &str, cancel: &AtomicBool) -> Result<Transcript> {
@@ -213,6 +229,7 @@ impl Api {
     fn try_local_transcribe(
         &mut self,
         wav: &[u8],
+        allow_empty: bool,
         local_base: &str,
         local_model: &str,
         cancel: &AtomicBool,
@@ -253,7 +270,7 @@ impl Api {
                             "error_kind": if text.is_empty() { "empty_transcript" } else { "none" },
                             "usage": usage,
                         }));
-                        if text.is_empty() {
+                        if text.is_empty() && !allow_empty {
                             eprintln!("Velo native API: local STT returned empty text; falling back to cloud");
                             return Ok(None);
                         }
@@ -312,19 +329,19 @@ impl Api {
 
     fn request(&mut self, operation: Operation<'_>, cancel: &AtomicBool) -> Result<Transcript> {
         self.attempts.clear();
-        if let Operation::Transcribe(wav) = operation
+        if let Operation::Transcribe { wav, allow_empty } = operation
             && self.mode == Provider::Auto
             && !self.local_retry.is_some_and(|at| Instant::now() < at)
             && let Some((local_base, local_model)) = self.resolve_local_stt()
             && let Some(transcript) =
-                self.try_local_transcribe(wav, &local_base, &local_model, cancel)?
+                self.try_local_transcribe(wav, allow_empty, &local_base, &local_model, cancel)?
         {
             return Ok(transcript);
         }
         let started = Instant::now();
         let budget = operation.budget();
         let max_attempts = match operation {
-            Operation::Transcribe(_) => MAX_ATTEMPTS,
+            Operation::Transcribe { .. } => MAX_ATTEMPTS,
             Operation::Edit(_) => 1,
         };
         let mut failure = "No key for selected provider".to_string();
@@ -351,7 +368,7 @@ impl Api {
                 }
                 let attempt_start = Instant::now();
                 let request = match operation {
-                    Operation::Transcribe(wav) => {
+                    Operation::Transcribe { wav, .. } => {
                         let part = multipart::Part::bytes(wav.to_vec()).file_name("recording.wav").mime_str("audio/wav")?;
                         let form = multipart::Form::new().text("model", model.clone()).text("language", "ru").part("file", part);
                         self.client.post(format!("{}/audio/transcriptions", self.bases[index])).multipart(form)
@@ -377,7 +394,7 @@ impl Api {
                             match response.json::<Value>() {
                                 Ok(data) => {
                                     let text = match operation {
-                                        Operation::Transcribe(_) => data["text"].as_str(),
+                                        Operation::Transcribe { .. } => data["text"].as_str(),
                                         Operation::Edit(_) => {
                                             data["choices"][0]["message"]["content"].as_str()
                                         }
@@ -385,6 +402,13 @@ impl Api {
                                     .unwrap_or("")
                                     .trim()
                                     .to_string();
+                                    let allow_empty = matches!(
+                                        operation,
+                                        Operation::Transcribe {
+                                            allow_empty: true,
+                                            ..
+                                        }
+                                    );
                                     let incomplete = matches!(operation, Operation::Edit(_))
                                         && data["choices"][0]["finish_reason"].as_str()
                                             != Some("stop");
@@ -402,7 +426,7 @@ impl Api {
                                     if incomplete {
                                         bail!("{provider}: editor returned an incomplete response")
                                     }
-                                    if text.is_empty() {
+                                    if text.is_empty() && !allow_empty {
                                         bail!("{provider}: empty text response")
                                     }
                                     return Ok(Transcript {
@@ -1028,5 +1052,75 @@ mod tests {
         assert!(routes[0].contains("/local/audio/transcriptions"));
         assert!(routes[1].contains("/local/audio/transcriptions"));
         assert!(routes[2].contains("/cloud/audio/transcriptions"));
+    }
+
+    #[test]
+    fn transcribe_chunk_accepts_empty_local_reply_without_cloud_fallback() {
+        use std::{
+            io::{BufRead, Read, Write},
+            net::TcpListener,
+            sync::atomic::AtomicBool,
+            thread,
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if line.to_ascii_lowercase().starts_with("content-length:") {
+                    length = line
+                        .split(':')
+                        .nth(1)
+                        .unwrap()
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let body = r#"{"text":"","usage":{"cost":0.0,"model":"gigaam-v3-e2e-rnnt"}}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            first
+        });
+        let mut api = super::Api {
+            client: reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+            keys: ["primary".into(), String::new()],
+            bases: [format!("{base}/cloud"), String::new()],
+            mode: crate::settings::Provider::Auto,
+            primary_retry: None,
+            local_retry: None,
+            local_override: Some((format!("{base}/local"), "gigaam-v3-e2e-rnnt".into())),
+            allow_local_autodiscovery: false,
+            attempts: Vec::new(),
+        };
+        let resp = api
+            .transcribe_chunk(b"wav", &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(resp.provider, "local");
+        assert_eq!(resp.text, "");
+        assert!(api.local_retry.is_none());
+        let route = server.join().unwrap();
+        assert!(route.contains("/local/audio/transcriptions"));
     }
 }

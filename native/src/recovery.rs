@@ -47,19 +47,41 @@ pub fn run(session: &Path, cancel: &AtomicBool) -> Result<Outcome> {
 }
 
 fn read_audio(session: &Path) -> Result<Vec<u8>> {
-    let file = OpenOptions::new()
+    match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(session.join("audio.wav"))
-        .context("Не удалось открыть сохранённое аудио")?;
-    if !file.metadata()?.is_file() {
-        bail!("Аудиозапись должна быть обычным файлом");
+    {
+        Ok(file) => {
+            if !file.metadata()?.is_file() {
+                bail!("Аудиозапись должна быть обычным файлом");
+            }
+            let mut wav = Vec::new();
+            file.take(audio::MAX_WAV_BYTES as u64 + 1)
+                .read_to_end(&mut wav)?;
+            audio::validate_wav(&wav)?;
+            Ok(wav)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(session.join("audio.pcm"))
+                .context("Не удалось открыть сохранённое аудио")?;
+            if !file.metadata()?.is_file() {
+                bail!("Аудиозапись должна быть обычным файлом");
+            }
+            let mut pcm = Vec::new();
+            file.take(audio::MAX_BYTES as u64 + 1)
+                .read_to_end(&mut pcm)?;
+            if pcm.len() < 2 || pcm.len() > audio::MAX_BYTES {
+                bail!("Повреждённая или слишком длинная аудиозапись");
+            }
+            pcm.truncate(pcm.len() / 2 * 2);
+            Ok(audio::wav(&pcm))
+        }
+        Err(error) => Err(error).context("Не удалось открыть сохранённое аудио"),
     }
-    let mut wav = Vec::new();
-    file.take(audio::MAX_WAV_BYTES as u64 + 1)
-        .read_to_end(&mut wav)?;
-    audio::validate_wav(&wav)?;
-    Ok(wav)
 }
 
 pub(crate) fn run_with(
@@ -145,8 +167,13 @@ pub(crate) fn run_with(
         .as_ref()
         .is_ok_and(|outcome| *outcome == Outcome::Recovered)
     {
-        fs::remove_file(session.join("audio.wav"))
-            .context("Текст сохранён, но удалить аудио не удалось")?;
+        for name in ["audio.wav", "audio.pcm", "full.wav"] {
+            if let Err(error) = fs::remove_file(session.join(name))
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error).context("Текст сохранён, но удалить аудио не удалось");
+            }
+        }
     }
     result
 }
@@ -313,5 +340,18 @@ mod tests {
         sessions::private_write(&f.0.join("result.json"), b"{partial").unwrap();
         assert!(f.run(&AtomicBool::new(false), "overwrite").is_err());
         assert_eq!(fs::read(f.0.join("result.json")).unwrap(), b"{partial");
+    }
+
+    #[test]
+    fn recovery_supports_streaming_audio_pcm_format() {
+        let f = Fixture::new();
+        fs::remove_file(f.0.join("audio.wav")).unwrap();
+        sessions::private_write(&f.0.join("audio.pcm"), &vec![0u8; 32000]).unwrap();
+        assert_eq!(
+            f.run(&AtomicBool::new(false), "Восстановлено из PCM").unwrap(),
+            Outcome::Recovered
+        );
+        assert_eq!(sessions::saved_text(&f.0).unwrap(), "Восстановлено из PCM");
+        assert!(!f.0.join("audio.pcm").exists());
     }
 }

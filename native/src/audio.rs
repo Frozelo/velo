@@ -14,7 +14,7 @@ use std::{
 
 pub const RATE: u32 = 16_000;
 /// 10-minute cap keeps long hands-free dictations bounded without cutting off normal speech.
-const MAX_BYTES: usize = RATE as usize * 2 * 600;
+pub const MAX_BYTES: usize = RATE as usize * 2 * 600;
 pub const MAX_WAV_BYTES: usize = MAX_BYTES + 44;
 
 /// Recovery accepts the exact bounded WAV format produced by native capture.

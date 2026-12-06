@@ -59,20 +59,48 @@ pub fn lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub fn save_recording(pcm: &[u8]) -> Result<Session> {
-    let root = root()?;
-    fs::create_dir_all(&root)?;
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+pub fn create() -> Result<Session> {
+    create_at(&root()?)
+}
+
+pub fn create_at(root: &Path) -> Result<Session> {
+    fs::create_dir_all(root)?;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let session = root.join(id.to_string());
     fs::create_dir(&session)?;
     fs::set_permissions(&session, fs::Permissions::from_mode(0o700))?;
     let lock = lock(&session)?;
-    private_write(&session.join("audio.wav"), &crate::audio::wav(pcm))?;
     Ok(Session {
         path: session,
         _lock: lock,
     })
+}
+
+pub fn open_audio_journal(session: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(session.join("audio.pcm"))?)
+}
+
+pub fn discard(session: &Path) {
+    let _ = fs::remove_dir_all(session);
+}
+
+pub fn remove_audio_files(session: &Path) {
+    for name in ["audio.pcm", "audio.wav", "full.wav"] {
+        let _ = fs::remove_file(session.join(name));
+    }
+}
+
+#[allow(dead_code)]
+pub fn save_recording(pcm: &[u8]) -> Result<Session> {
+    let session = create()?;
+    private_write(&session.path.join("audio.wav"), &crate::audio::wav(pcm))?;
+    Ok(session)
 }
 
 /// Publish complete JSON on the same filesystem, with private permissions.
@@ -212,7 +240,8 @@ pub fn list(root: &Path, limit: usize) -> Result<Vec<Entry>> {
             Entry {
                 id,
                 has_result: regular_file(&path.join("result.json")),
-                has_audio: regular_file(&path.join("audio.wav")),
+                has_audio: regular_file(&path.join("audio.wav"))
+                    || regular_file(&path.join("audio.pcm")),
                 path,
                 report,
                 recovery,

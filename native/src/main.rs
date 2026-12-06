@@ -2,6 +2,7 @@ mod api;
 mod audio;
 mod history;
 mod linux;
+mod pipeline;
 mod polish;
 mod recovery;
 mod segmenter;
@@ -11,23 +12,23 @@ mod settings_ui;
 mod ui;
 
 use anyhow::{Context, Result, bail};
-use sessions::{private_write, save_recording};
+use sessions::private_write;
 use std::{
     env,
-    fs::{self, OpenOptions},
+    fs::OpenOptions,
     os::unix::{fs::OpenOptionsExt, io::AsRawFd},
     path::PathBuf,
     process::Command,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Phase {
     Idle,
     Recording,
@@ -35,11 +36,259 @@ pub enum Phase {
     Ready,
     Error,
 }
+
+pub struct SessionControl {
+    pub id: u64,
+    pub stop: Arc<AtomicBool>,
+    pub cancel: Arc<AtomicBool>,
+}
+
 pub enum Event {
-    Down,
-    Start,
-    Phase(Phase),
-    Error(String),
+    StartRecording(SessionControl),
+    RecordingStopped { id: u64 },
+    Phase { id: u64, phase: Phase },
+    Error { id: Option<u64>, message: String },
+}
+
+struct RecordingSlotGuard {
+    slot: Arc<AtomicBool>,
+    released: bool,
+}
+
+impl RecordingSlotGuard {
+    fn new(slot: Arc<AtomicBool>) -> Self {
+        Self {
+            slot,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.slot.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for RecordingSlotGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn run_session_job(
+    id: u64,
+    stop: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    recording_slot: Arc<AtomicBool>,
+    api_state: Arc<Mutex<Option<api::Api>>>,
+    delivery_lock: Arc<Mutex<()>>,
+    events: mpsc::Sender<Event>,
+) {
+    let mut slot_guard = RecordingSlotGuard::new(recording_slot);
+    let mut saved_session: Option<sessions::Session> = None;
+    let mut report = serde_json::json!({
+        "outcome": "failed",
+        "stage": "capture",
+        "segmentation": "pause-v1",
+    });
+
+    let outcome: Result<Option<Phase>> = (|| {
+        // Freeze the route for this recording; settings changes apply
+        // to the next job without rebuilding the pooled HTTP client.
+        let config = settings::effective_config()?;
+        let provider = config.provider;
+        report["provider_mode"] = serde_json::json!(provider.as_str());
+        let target = linux::focused_window();
+        report["target_window_id"] = target
+            .as_ref()
+            .and_then(|w| w.get("id"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        let recording = sessions::create()?;
+        let session = recording.path.clone();
+        saved_session = Some(recording);
+
+        let started = Instant::now();
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<u8>>();
+        let capture_stop = stop.clone();
+        let capture_handle = thread::spawn(move || {
+            audio::capture_stream(capture_stop, Duration::from_secs(600), pcm_tx)
+        });
+
+        let api_for_chunks = api_state.clone();
+        let events_for_stop = events.clone();
+        let mut captured_at: Option<Instant> = None;
+        let stream_result = pipeline::run_stream(
+            &session,
+            pcm_rx,
+            cancel.clone(),
+            || {
+                slot_guard.release();
+                captured_at = Some(Instant::now());
+                let _ = events_for_stop.send(Event::RecordingStopped { id });
+            },
+            move |wav, allow_empty, cancel_flag| {
+                let mut guard = api_for_chunks
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("API lock poisoned"))?;
+                if guard.is_none() {
+                    *guard = Some(api::Api::with_provider(provider)?);
+                }
+                let api = guard.as_mut().unwrap();
+                api.set_provider(provider);
+                let resp = if allow_empty {
+                    api.transcribe_chunk(wav, cancel_flag)?
+                } else {
+                    api.transcribe(wav, cancel_flag)?
+                };
+                Ok(pipeline::ChunkResponse {
+                    text: resp.text,
+                    usage: resp.usage,
+                    provider: resp.provider,
+                    model: resp.model,
+                    attempts: api.attempts.clone(),
+                })
+            },
+        );
+        slot_guard.release();
+        let capture_res = capture_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("PipeWire capture thread panicked"))?;
+        report["capture_seconds"] = serde_json::json!(started.elapsed().as_secs_f64());
+
+        if let Err(err) = capture_res {
+            report["capture_error"] = serde_json::json!(err.to_string());
+            return Err(err);
+        }
+
+        let transcribed = match stream_result? {
+            pipeline::StreamOutcome::Trivial => {
+                saved_session.take();
+                sessions::discard(&session);
+                return Ok(Some(Phase::Idle));
+            }
+            pipeline::StreamOutcome::Cancelled {
+                stage,
+                total_bytes,
+                chunks,
+                boundaries,
+            } => {
+                if total_bytes == 0 {
+                    saved_session.take();
+                    sessions::discard(&session);
+                } else {
+                    report["outcome"] = serde_json::json!(stage);
+                    report["audio_seconds"] = serde_json::json!(total_bytes as f64 / 32000.0);
+                    report["chunks"] = serde_json::json!(chunks);
+                    report["boundaries"] = serde_json::json!(boundaries);
+                }
+                return Ok(Some(Phase::Idle));
+            }
+            pipeline::StreamOutcome::Transcribed(t) => t,
+        };
+
+        report["audio_seconds"] = serde_json::json!(transcribed.total_bytes as f64 / 32000.0);
+        report["chunks"] = serde_json::json!(transcribed.chunks);
+        report["chunk_seconds"] = serde_json::json!(
+            transcribed
+                .boundaries
+                .iter()
+                .enumerate()
+                .map(|(i, &end)| {
+                    let prev = if i == 0 { 0 } else { transcribed.boundaries[i - 1] };
+                    (end - prev) as f64 / 32000.0
+                })
+                .collect::<Vec<_>>()
+        );
+        report["api_attempts"] = serde_json::json!(transcribed.attempts);
+        report["stop_to_text_seconds"] =
+            serde_json::json!(transcribed.stop_to_text.as_secs_f64());
+        report["provider"] = serde_json::json!(transcribed.provider);
+        report["model"] = serde_json::json!(transcribed.model);
+        report["stage"] = serde_json::json!("delivery");
+
+        let result_json = serde_json::json!({
+            "text": transcribed.text,
+            "provider": transcribed.provider,
+            "model": transcribed.model,
+            "usage": transcribed.usage,
+        });
+        sessions::atomic_json(&session.join("result.json"), &result_json, true)?;
+        sessions::remove_audio_files(&session);
+
+        if config.polish && !cancel.load(Ordering::Relaxed) {
+            report["stage"] = serde_json::json!("edit");
+            let mut guard = api_state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("API lock poisoned"))?;
+            if guard.is_none() {
+                *guard = Some(api::Api::with_provider(provider)?);
+            }
+            let api = guard.as_mut().unwrap();
+            api.set_provider(provider);
+            if let Err(error) = polish::apply(&session, api, &cancel) {
+                eprintln!("Velo editor: {error}");
+            }
+        }
+
+        let text = sessions::saved_text(&session)?;
+        report["stage"] = serde_json::json!("delivery");
+        if !cancel.load(Ordering::Relaxed) {
+            let _delivery_guard = delivery_lock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Delivery lock poisoned"))?;
+            let delivery = linux::paste(&text, &target, &cancel)?;
+            report["delivery_reason"] = serde_json::json!(delivery.reason);
+            report["delivery_checked_window_ids"] = serde_json::json!(delivery.checked_windows);
+            let pasted = delivery.pasted;
+            report["outcome"] = serde_json::json!(if delivery.reason == "cancelled" {
+                "cancelled_during_delivery"
+            } else if pasted {
+                "paste_requested"
+            } else {
+                "clipboard_only"
+            });
+            println!(
+                "Velo native: {} via {} ({} chunk{}, {:.2}s stop→text)",
+                if pasted {
+                    "paste requested"
+                } else {
+                    delivery.reason
+                },
+                transcribed.provider,
+                transcribed.chunks,
+                if transcribed.chunks == 1 { "" } else { "s" },
+                transcribed.stop_to_text.as_secs_f64(),
+            );
+        } else {
+            report["outcome"] = serde_json::json!("cancelled_after_api");
+        }
+        if let Some(stopped) = captured_at {
+            report["capture_end_to_result_seconds"] =
+                serde_json::json!(stopped.elapsed().as_secs_f64());
+        }
+        Ok(Some(Phase::Ready))
+    })();
+
+    if let Some(session) = saved_session
+        && let Err(error) = private_write(
+            &session.path.join("report.json"),
+            &serde_json::to_vec(&report).unwrap(),
+        )
+    {
+        eprintln!("Native diagnostics could not be saved: {error}");
+    }
+    let _ = match outcome {
+        Ok(Some(phase)) => events.send(Event::Phase { id, phase }),
+        Ok(None) => Ok(()),
+        Err(error) => events.send(Event::Error {
+            id: Some(id),
+            message: format!("{error:#}"),
+        }),
+    };
 }
 
 fn held() -> Result<()> {
@@ -65,139 +314,52 @@ fn held() -> Result<()> {
     if unsafe { libc::flock(instance.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         bail!("Another native Velo instance is running");
     }
-    let stop = Arc::new(AtomicBool::new(true));
-    let cancel = Arc::new(AtomicBool::new(false));
+
     let (events, receiver) = mpsc::channel();
-    let (commands, jobs) = mpsc::channel();
+    let api_state: Arc<Mutex<Option<api::Api>>> = Arc::new(Mutex::new(None));
+    let delivery_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    let recording_slot = Arc::new(AtomicBool::new(false));
+    let next_id = Arc::new(AtomicU64::new(1));
+
     let keyboard_events = events.clone();
-    let keyboard_stop = stop.clone();
     thread::spawn(move || {
+        let mut active_stop: Option<Arc<AtomicBool>> = None;
         let result = linux::listen(|down| {
             if down {
-                keyboard_stop.store(false, Ordering::Relaxed);
-                let _ = keyboard_events.send(Event::Down);
-            } else {
-                keyboard_stop.store(true, Ordering::Relaxed);
+                if recording_slot
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let id = next_id.fetch_add(1, Ordering::Relaxed);
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    active_stop = Some(stop.clone());
+                    let _ = keyboard_events.send(Event::StartRecording(SessionControl {
+                        id,
+                        stop: stop.clone(),
+                        cancel: cancel.clone(),
+                    }));
+                    let slot = recording_slot.clone();
+                    let api = api_state.clone();
+                    let delivery = delivery_lock.clone();
+                    let job_events = keyboard_events.clone();
+                    thread::spawn(move || {
+                        run_session_job(id, stop, cancel, slot, api, delivery, job_events);
+                    });
+                }
+            } else if let Some(stop) = active_stop.take() {
+                stop.store(true, Ordering::Relaxed);
             }
         });
         if let Err(error) = result {
-            let _ = keyboard_events.send(Event::Error(format!("Keyboard: {error:#}")));
+            let _ = keyboard_events.send(Event::Error {
+                id: None,
+                message: format!("Keyboard: {error:#}"),
+            });
         }
     });
-    let worker_events = events.clone();
-    let recording_stop = stop.clone();
-    let cancelled = cancel.clone();
-    thread::spawn(move || {
-        let mut client = None;
-        while jobs.recv().is_ok() {
-            let mut saved_session = None;
-            let mut report = serde_json::json!({"outcome":"failed", "stage":"capture"});
-            let result: Result<()> = (|| {
-                // Freeze the route for this recording; settings changes apply
-                // to the next job without rebuilding the pooled HTTP client.
-                let config = settings::effective_config()?;
-                let provider = config.provider;
-                report["provider_mode"] = serde_json::json!(provider.as_str());
-                let target = linux::focused_window();
-                report["target_window_id"] = target
-                    .as_ref()
-                    .and_then(|w| w.get("id"))
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                let started = Instant::now();
-                let pcm = audio::capture(recording_stop.clone(), Duration::from_secs(120))?;
-                let captured = Instant::now();
-                let recording = save_recording(&pcm)?;
-                let session = recording.path.clone();
-                saved_session = Some(recording);
-                report["audio_seconds"] = serde_json::json!(pcm.len() as f64 / 32000.0);
-                report["capture_seconds"] = serde_json::json!(started.elapsed().as_secs_f64());
-                if cancelled.load(Ordering::Relaxed) {
-                    report["outcome"] = serde_json::json!("cancelled_before_api");
-                    return Ok(());
-                }
-                let _ = worker_events.send(Event::Phase(Phase::Processing));
-                report["stage"] = serde_json::json!("api");
-                if client.is_none() {
-                    client = Some(api::Api::with_provider(provider)?);
-                }
-                let api_started = Instant::now();
-                let api = client.as_mut().unwrap();
-                api.set_provider(provider);
-                let response = api.transcribe(&audio::wav(&pcm), &cancelled);
-                report["api_attempts"] = serde_json::json!(api.attempts);
-                report["api_seconds"] = serde_json::json!(api_started.elapsed().as_secs_f64());
-                let transcript = match response {
-                    Ok(transcript) => transcript,
-                    Err(_) if cancelled.load(Ordering::Relaxed) => {
-                        report["outcome"] = serde_json::json!("cancelled_during_api");
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        report["api_error"] = serde_json::json!(error.to_string());
-                        return Err(error).with_context(|| {
-                            format!("Recording retained at {}", session.display())
-                        });
-                    }
-                };
-                report["provider"] = serde_json::json!(transcript.provider);
-                report["model"] = serde_json::json!(transcript.model);
-                report["stage"] = serde_json::json!("delivery");
-                let result = serde_json::json!({"text": transcript.text, "provider": transcript.provider, "model": transcript.model, "usage": transcript.usage});
-                sessions::atomic_json(&session.join("result.json"), &result, true)?;
-                fs::remove_file(session.join("audio.wav"))?;
-                if config.polish && !cancelled.load(Ordering::Relaxed) {
-                    report["stage"] = serde_json::json!("edit");
-                    if let Err(error) = polish::apply(&session, api, &cancelled) {
-                        eprintln!("Velo editor: {error}");
-                    }
-                }
-                let text = sessions::saved_text(&session)?;
-                report["stage"] = serde_json::json!("delivery");
-                if !cancelled.load(Ordering::Relaxed) {
-                    let delivery = linux::paste(&text, &target, &cancelled)?;
-                    report["delivery_reason"] = serde_json::json!(delivery.reason);
-                    report["delivery_checked_window_ids"] =
-                        serde_json::json!(delivery.checked_windows);
-                    let pasted = delivery.pasted;
-                    report["outcome"] = serde_json::json!(if delivery.reason == "cancelled" {
-                        "cancelled_during_delivery"
-                    } else if pasted {
-                        "paste_requested"
-                    } else {
-                        "clipboard_only"
-                    });
-                    println!(
-                        "Velo native: {} via {}",
-                        if pasted {
-                            "paste requested"
-                        } else {
-                            delivery.reason
-                        },
-                        transcript.provider
-                    );
-                } else {
-                    report["outcome"] = serde_json::json!("cancelled_after_api");
-                }
-                report["capture_end_to_result_seconds"] =
-                    serde_json::json!(captured.elapsed().as_secs_f64());
-                Ok(())
-            })();
-            if let Some(session) = saved_session
-                && let Err(error) = private_write(
-                    &session.path.join("report.json"),
-                    &serde_json::to_vec(&report).unwrap(),
-                )
-            {
-                eprintln!("Native diagnostics could not be saved: {error}");
-            }
-            let _ = match result {
-                Ok(()) => worker_events.send(Event::Phase(Phase::Ready)),
-                Err(error) => worker_events.send(Event::Error(format!("{error:#}"))),
-            };
-        }
-    });
-    ui::run(receiver, commands, stop, cancel, false);
+
+    ui::run(receiver, false);
     Ok(())
 }
 
@@ -232,14 +394,7 @@ fn main() -> Result<()> {
         }
         Some("--demo") => {
             let (_send, receiver) = mpsc::channel();
-            let (commands, _jobs) = mpsc::channel();
-            ui::run(
-                receiver,
-                commands,
-                Arc::new(AtomicBool::new(true)),
-                Arc::new(AtomicBool::new(false)),
-                true,
-            );
+            ui::run(receiver, true);
         }
         Some("--hold") => held()?,
         Some("--history") => history::run()?,
@@ -256,7 +411,7 @@ fn main() -> Result<()> {
             }
         }
         _ => println!(
-            "Velo native integration spike\n  --doctor          input permissions\n  --capture-test 2  native microphone test, no API\n  --demo            capsule preview, no microphone or API\n  --hold            hold Right Cmd (existing keyd F24); release to transcribe and paste\n  --history         saved native dictations; view, copy or retry via API\n  --history-list    list session metadata in the terminal, no text or API\n  --settings        choose native dictation provider, no API requests\n\nPython version remains the default. Native spike: batch STT, optional text editing, provider settings; no microphone selection yet."
+            "Velo native\n  --doctor          input permissions\n  --capture-test 2  native microphone test, no API\n  --demo            capsule preview, no microphone or API\n  --hold            hold Right Cmd (keyd F24); release to transcribe and paste\n  --history         saved native dictations; view, copy or retry via API\n  --history-list    list session metadata in the terminal, no text or API\n  --settings        choose native dictation provider, no API requests"
         ),
     }
     Ok(())
