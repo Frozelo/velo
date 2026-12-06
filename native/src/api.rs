@@ -71,6 +71,11 @@ pub struct Transcript {
     pub model: String,
 }
 
+/// Read-only local STT daemon status for `--doctor` (never reads API keys).
+pub fn local_stt_status() -> Option<(String, String)> {
+    discover_local_stt()
+}
+
 fn discover_local_stt() -> Option<(String, String)> {
     if let Ok(override_url) = env::var("VELO_LOCAL_STT_URL") {
         let cleaned = override_url.trim().trim_end_matches('/').to_string();

@@ -282,24 +282,54 @@ fn run_session_job(
             } else {
                 "clipboard_only"
             });
+            let delivery_secs = captured_at
+                .map(|stopped| stopped.elapsed().as_secs_f64())
+                .unwrap_or(transcribed.stop_to_text.as_secs_f64());
+            let edit_label = match edit_reason {
+                Some(reason) => format!("{edit_status}({reason})"),
+                None => edit_status.to_string(),
+            };
             println!(
-                "Velo native: {} via {} ({} chunk{}, {:.2}s stop→text)",
+                "Velo native: {} via {} (model={}, chunks={}, audio={:.2}s, stop->text={:.2}s, edit={}, stop->delivery={:.2}s)",
                 if pasted {
-                    "paste requested"
+                    "paste_requested"
                 } else {
                     delivery.reason
                 },
                 transcribed.provider,
+                transcribed.model,
                 transcribed.chunks,
-                if transcribed.chunks == 1 { "" } else { "s" },
+                transcribed.total_bytes as f64 / 32000.0,
                 transcribed.stop_to_text.as_secs_f64(),
+                edit_label,
+                delivery_secs,
             );
+            sessions::append_timing(&serde_json::json!({
+                "ts": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                "provider": transcribed.provider,
+                "model": transcribed.model,
+                "chunks": transcribed.chunks,
+                "segmentation": "pause-v1",
+                "audio_seconds": (transcribed.total_bytes as f64 / 32000.0 * 1000.0).round() / 1000.0,
+                "stop_to_text_seconds": (transcribed.stop_to_text.as_secs_f64() * 1000.0).round() / 1000.0,
+                "edit_status": edit_status,
+                "edit_reason": edit_reason,
+                "stop_to_delivery_seconds": (delivery_secs * 1000.0).round() / 1000.0,
+                "outcome": report["outcome"],
+            }));
         } else {
             report["outcome"] = serde_json::json!("cancelled_after_api");
         }
         if let Some(stopped) = captured_at {
             report["capture_end_to_result_seconds"] =
                 serde_json::json!(stopped.elapsed().as_secs_f64());
+        }
+        let cleaned = sessions::maybe_cleanup(Duration::from_secs(24 * 3600));
+        if cleaned > 0 {
+            eprintln!("Velo native: cleaned up {cleaned} expired sessions");
         }
         Ok(Some(Phase::Ready))
     })();
@@ -335,6 +365,10 @@ fn held() -> Result<()> {
     linux::check_input()?;
     if let Err(err) = linux::warm_uinput() {
         eprintln!("Velo native: uinput warmup deferred: {err}");
+    }
+    let cleaned = sessions::maybe_cleanup(Duration::from_secs(24 * 3600));
+    if cleaned > 0 {
+        eprintln!("Velo native: cleaned up {cleaned} expired sessions");
     }
     let runtime =
         PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is required")?);
@@ -437,7 +471,45 @@ fn main() -> Result<()> {
         Some("--version") => println!("velo-native {}", env!("CARGO_PKG_VERSION")),
         Some("--doctor") => {
             linux::check_input()?;
-            println!("GTK4: compiled; PipeWire: native backend; API keys are not read by doctor");
+            linux::doctor_environment();
+            match api::local_stt_status() {
+                Some((url, model)) => println!("Local STT: active ({url}, model={model})"),
+                None => println!("Local STT: not detected (will use cloud fallback)"),
+            }
+            match settings::effective_config() {
+                Ok(cfg) => println!(
+                    "Config: provider={}, polish={} ({})",
+                    cfg.provider.as_str(),
+                    cfg.polish.as_str(),
+                    settings::path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| "unknown".into())
+                ),
+                Err(err) => println!("Config: invalid ({err})"),
+            }
+            let glossary = text_post::load_glossary(None);
+            let glossary_path = text_post::default_glossary_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "unknown".into());
+            println!(
+                "Glossary: {} replacements, {} terms ({glossary_path})",
+                glossary.replacements.len(),
+                glossary.terms.len()
+            );
+            if let Ok(root) = sessions::root() {
+                println!("Sessions: {}", root.display());
+            }
+            let hold_active = Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", "velo-hold.service"])
+                .status()
+                .is_ok_and(|s| s.success());
+            println!(
+                "Services: velo-hold.service={}",
+                if hold_active { "active" } else { "inactive" }
+            );
+            println!(
+                "GTK4: compiled; PipeWire: native streaming backend; API keys are not read by doctor"
+            );
         }
         Some("--capture-test") => {
             let seconds: u64 = args.get(2).map(String::as_str).unwrap_or("2").parse()?;

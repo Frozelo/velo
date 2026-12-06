@@ -9,7 +9,7 @@ use std::{
         unix::fs::{OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const HISTORY_LIMIT: usize = 100;
@@ -93,6 +93,89 @@ pub fn discard(session: &Path) {
 pub fn remove_audio_files(session: &Path) {
     for name in ["audio.pcm", "audio.wav", "full.wav"] {
         let _ = fs::remove_file(session.join(name));
+    }
+}
+
+/// Remove unlocked session directories older than `max_age`.
+/// Active recordings or recoveries holding `session.lock` are always skipped.
+pub fn cleanup_at(root: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let mtime = fs::metadata(path.join("report.json"))
+            .or_else(|_| fs::metadata(&path))
+            .and_then(|m| m.modified())
+            .ok();
+        let expired = match mtime {
+            Some(t) => t.elapsed().unwrap_or_default() >= max_age,
+            None => false,
+        };
+        if !expired {
+            continue;
+        }
+        if let Ok(_guard) = lock(&path)
+            && fs::remove_dir_all(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Throttled (once per hour) 24h cleanup of expired session folders.
+pub fn maybe_cleanup(max_age: Duration) -> usize {
+    let Ok(sessions_root) = root() else {
+        return 0;
+    };
+    let Some(state_dir) = sessions_root.parent() else {
+        return 0;
+    };
+    let marker = state_dir.join("last-cleanup");
+    if let Ok(meta) = fs::metadata(&marker)
+        && let Ok(modified) = meta.modified()
+        && modified.elapsed().unwrap_or_default() < Duration::from_secs(3600)
+    {
+        return 0;
+    }
+    let count = cleanup_at(&sessions_root, max_age);
+    let _ = fs::create_dir_all(state_dir);
+    let _ = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&marker);
+    count
+}
+
+/// Append a compact, text-free timing JSON line to `~/.local/state/velo-native/timings.jsonl`.
+pub fn append_timing(entry: &Value) {
+    let Ok(sessions_root) = root() else {
+        return;
+    };
+    let Some(state_dir) = sessions_root.parent() else {
+        return;
+    };
+    let _ = fs::create_dir_all(state_dir);
+    let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(state_dir.join("timings.jsonl"))
+        && let Ok(line) = serde_json::to_string(entry)
+    {
+        let _ = writeln!(file, "{line}");
     }
 }
 
@@ -353,5 +436,27 @@ mod tests {
             0o600
         );
         assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cleanup_skips_active_locked_session_and_removes_expired_unlocked() {
+        let fixture = Fixture::new();
+        let active = fixture.session("100");
+        let _non_session = fixture.session("notes");
+        let guard = lock(&active).unwrap();
+        assert_eq!(cleanup_at(&fixture.0, Duration::ZERO), 0);
+        assert!(active.exists());
+        drop(guard);
+        assert_eq!(cleanup_at(&fixture.0, Duration::ZERO), 1);
+        assert!(!active.exists());
+        assert!(fixture.0.join("notes").exists());
+    }
+
+    #[test]
+    fn cleanup_preserves_recent_sessions() {
+        let fixture = Fixture::new();
+        let recent = fixture.session("200");
+        assert_eq!(cleanup_at(&fixture.0, Duration::from_secs(24 * 3600)), 0);
+        assert!(recent.exists());
     }
 }

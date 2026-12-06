@@ -696,6 +696,48 @@ pub fn check_input() -> Result<()> {
     Ok(())
 }
 
+fn binary_in_path(name: &str) -> bool {
+    let Some(paths) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&paths).any(|dir| {
+        let full = dir.join(name);
+        fs::metadata(&full).is_ok_and(|m| m.is_file())
+    })
+}
+
+pub fn doctor_environment() {
+    let env_map = wayland_env(false);
+    let wl = env_map
+        .get("WAYLAND_DISPLAY")
+        .map(String::as_str)
+        .unwrap_or("missing");
+    let niri_sock = env_map
+        .get("NIRI_SOCKET")
+        .map(String::as_str)
+        .unwrap_or("missing");
+    let wl_copy = if binary_in_path("wl-copy") {
+        "ok"
+    } else {
+        "missing"
+    };
+    let niri_bin = if binary_in_path("niri") {
+        "ok"
+    } else {
+        "missing"
+    };
+    let focus_ok = focused_window().is_some();
+    println!(
+        "Wayland: WAYLAND_DISPLAY={wl}, wl-copy={wl_copy}; Niri: bin={niri_bin}, socket={}, focused_window={}",
+        if niri_sock == "missing" {
+            "missing"
+        } else {
+            "ok"
+        },
+        if focus_ok { "ok" } else { "unavailable" }
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
