@@ -317,12 +317,35 @@ fn run_session_job(
                 edit_label,
                 delivery_secs,
             );
+            let session_id = session
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            let stt_summary = stats::summarize_attempts(&transcribed.attempts);
+            let effective_provider = if transcribed.provider == "local"
+                && stt_summary.openrouter_calls > 0
+            {
+                "openrouter"
+            } else if transcribed.provider == "local" && stt_summary.plusvibe_calls > 0 {
+                "plusvibe"
+            } else {
+                transcribed.provider
+            };
+            let edit_summary = if matches!(edit_status, "disabled" | "skipped_auto") {
+                None
+            } else {
+                stats::summarize_edit_report(&session)
+            };
+            let edit_cost_usd = edit_summary.as_ref().map_or(0.0, |e| e.cost_usd);
+            let edit_cost_complete = match edit_status {
+                "disabled" | "skipped_auto" => true,
+                _ => edit_summary.as_ref().is_some_and(|e| e.complete),
+            };
+            let total_cost_usd = stt_summary.cost_usd + edit_cost_usd;
+            let cost_complete = stt_summary.complete && edit_cost_complete;
             sessions::append_timing(&serde_json::json!({
-                "ts": std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                "provider": transcribed.provider,
+                "ts": stats::now_unix_secs(),
+                "session_id": session_id,
+                "provider": effective_provider,
                 "model": transcribed.model,
                 "chunks": transcribed.chunks,
                 "segmentation": "pause-v1",
@@ -330,6 +353,19 @@ fn run_session_job(
                 "stop_to_text_seconds": (transcribed.stop_to_text.as_secs_f64() * 1000.0).round() / 1000.0,
                 "edit_status": edit_status,
                 "edit_reason": edit_reason,
+                "edit_provider": edit_summary.as_ref().and_then(|e| e.provider.as_deref()),
+                "edit_model": edit_summary.as_ref().and_then(|e| e.model.as_deref()),
+                "stt_cost_usd": stt_summary.cost_usd,
+                "stt_cost_complete": stt_summary.complete,
+                "stt_openrouter_calls": stt_summary.openrouter_calls,
+                "stt_plusvibe_calls": stt_summary.plusvibe_calls,
+                "stt_local_calls": stt_summary.local_calls,
+                "edit_cost_usd": edit_cost_usd,
+                "edit_cost_complete": edit_cost_complete,
+                "edit_prompt_tokens": edit_summary.as_ref().map_or(0, |e| e.prompt_tokens),
+                "edit_completion_tokens": edit_summary.as_ref().map_or(0, |e| e.completion_tokens),
+                "total_cost_usd": total_cost_usd,
+                "cost_complete": cost_complete,
                 "stop_to_delivery_seconds": (delivery_secs * 1000.0).round() / 1000.0,
                 "outcome": report["outcome"],
             }));
@@ -584,6 +620,30 @@ fn main() -> Result<()> {
         }
         Some("--hold") => held()?,
         None | Some("--app") => app_ui::run(None)?,
+        Some("--stats") => app_ui::run(Some("stats"))?,
+        Some("--stats-summary") => {
+            let records = stats::load_all_records();
+            let summary = stats::summarize_period(
+                &records,
+                stats::StatsPeriod::AllTime,
+                stats::now_unix_secs(),
+            );
+            println!(
+                "Total: {} (native={}, legacy={})\nRoutes: local_only={} ({:.1}%), local_stt+api_edit={}, cloud_stt={}\nOpenRouter spend: {} (STT: {}, LLM edit: {}; unknown_cost_records={})\nDays in series: {}",
+                summary.total_count,
+                summary.native_count,
+                summary.legacy_count,
+                summary.local_only_count,
+                summary.local_only_percent(),
+                summary.hybrid_count,
+                summary.cloud_stt_count,
+                stats::format_usd(summary.total_cost_usd),
+                stats::format_usd(summary.stt_cost_usd),
+                stats::format_usd(summary.edit_cost_usd),
+                summary.unknown_cost_count,
+                summary.days.len(),
+            );
+        }
         Some("--history") => app_ui::run(Some("history"))?,
         Some("--dictionary") => app_ui::run(Some("dictionary"))?,
         Some("--settings") => app_ui::run(Some("settings"))?,
@@ -599,7 +659,7 @@ fn main() -> Result<()> {
             }
         }
         Some("--help" | "-h") | Some(_) => println!(
-            "Velo native\n  (no args) / --app         open Velo desktop application (Overview, History, Dictionary, Settings)\n  --hold                    run background push-to-talk / double-tap daemon with Wayland capsule\n  --history                 open desktop app on History tab\n  --dictionary              open desktop app on Dictionary (glossary) tab\n  --settings                open desktop app on Settings tab\n  --doctor                  input, Wayland, embedded ONNX, config & glossary checks\n  --capture-test 2          native microphone test, no API\n  --transcribe-local a.wav  offline GigaAM v3 ONNX test on a 16 kHz mono WAV\n  --demo                    floating capsule preview (draggable across screen edges)\n  --history-list            list session metadata in the terminal, no text or API"
+            "Velo native\n  (no args) / --app         open Velo desktop application (Overview, Stats, History, Dictionary, Settings)\n  --hold                    run background push-to-talk / double-tap daemon with Wayland capsule\n  --stats                   open desktop app on Statistics tab\n  --history                 open desktop app on History tab\n  --dictionary              open desktop app on Dictionary (glossary) tab\n  --settings                open desktop app on Settings tab\n  --doctor                  input, Wayland, embedded ONNX, config & glossary checks\n  --capture-test 2          native microphone test, no API\n  --transcribe-local a.wav  offline GigaAM v3 ONNX test on a 16 kHz mono WAV\n  --demo                    floating capsule preview (draggable across screen edges)\n  --history-list            list session metadata in the terminal, no text or API"
         ),
     }
     Ok(())

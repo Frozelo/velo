@@ -1,4 +1,4 @@
-use crate::{api, audio, polish, sessions, settings, text_post};
+use crate::{api, audio, polish, sessions, settings, stats, text_post};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
@@ -32,26 +32,86 @@ pub fn run(session: &Path, cancel: &AtomicBool) -> Result<Outcome> {
         && !cancel.load(Ordering::Relaxed)
     {
         let glossary = text_post::load_glossary(None);
-        let should_polish = match config.polish {
-            settings::PolishMode::Off => false,
-            settings::PolishMode::Always => true,
-            settings::PolishMode::Auto => sessions::saved_raw_text(session)
-                .ok()
-                .is_some_and(|raw| text_post::needs_polish(&raw, &glossary, 20).0),
+        let (should_polish, mut edit_status, edit_reason) = match config.polish {
+            settings::PolishMode::Off => (false, "disabled", None),
+            settings::PolishMode::Always => (true, "pending", Some("always")),
+            settings::PolishMode::Auto => match sessions::saved_raw_text(session).ok() {
+                Some(raw) => {
+                    let (needed, reason) = text_post::needs_polish(&raw, &glossary, 20);
+                    if needed {
+                        (true, "pending", Some(reason))
+                    } else {
+                        (false, "skipped_auto", Some(reason))
+                    }
+                }
+                None => (false, "disabled", None),
+            },
         };
         if should_polish {
             // Live capture keeps this lock for the entire pipeline. Recovery's STT
             // lock ended above, so reacquire it before publishing the edited text.
             match sessions::lock(session) {
-                Ok(_lock) => {
-                    if let Err(error) =
-                        polish::apply_with_glossary(session, &mut api, &glossary, cancel)
-                    {
+                Ok(_lock) => match polish::apply_with_glossary(session, &mut api, &glossary, cancel)
+                {
+                    Ok(()) => edit_status = "ok",
+                    Err(error) => {
                         eprintln!("Velo editor: {error}");
+                        edit_status = "failed";
                     }
+                },
+                Err(error) => {
+                    eprintln!("Velo editor: {error}");
+                    edit_status = "failed";
                 }
-                Err(error) => eprintln!("Velo editor: {error}"),
             }
+        }
+        if let Ok(rec_report) = sessions::read_json(&session.join("recovery.json")) {
+            let stt_attempts = rec_report["api_attempts"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let stt_summary = stats::summarize_attempts(stt_attempts);
+            let edit_summary = if matches!(edit_status, "disabled" | "skipped_auto") {
+                None
+            } else {
+                stats::summarize_edit_report(session)
+            };
+            let edit_cost_usd = edit_summary.as_ref().map_or(0.0, |e| e.cost_usd);
+            let edit_cost_complete = match edit_status {
+                "disabled" | "skipped_auto" => true,
+                _ => edit_summary.as_ref().is_some_and(|e| e.complete),
+            };
+            let provider = rec_report["provider"].as_str().unwrap_or("unknown");
+            let model = rec_report["model"].as_str().unwrap_or("");
+            let audio_seconds = rec_report["audio_seconds"].as_f64().unwrap_or(0.0);
+            let session_id = session
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            sessions::append_timing(&json!({
+                "ts": stats::now_unix_secs(),
+                "session_id": session_id,
+                "provider": provider,
+                "model": model,
+                "chunks": 1,
+                "segmentation": "recovery",
+                "audio_seconds": (audio_seconds * 1000.0).round() / 1000.0,
+                "edit_status": edit_status,
+                "edit_reason": edit_reason,
+                "edit_provider": edit_summary.as_ref().and_then(|e| e.provider.as_deref()),
+                "edit_model": edit_summary.as_ref().and_then(|e| e.model.as_deref()),
+                "stt_cost_usd": stt_summary.cost_usd,
+                "stt_cost_complete": stt_summary.complete,
+                "stt_openrouter_calls": stt_summary.openrouter_calls,
+                "stt_plusvibe_calls": stt_summary.plusvibe_calls,
+                "stt_local_calls": stt_summary.local_calls,
+                "edit_cost_usd": edit_cost_usd,
+                "edit_cost_complete": edit_cost_complete,
+                "edit_prompt_tokens": edit_summary.as_ref().map_or(0, |e| e.prompt_tokens),
+                "edit_completion_tokens": edit_summary.as_ref().map_or(0, |e| e.completion_tokens),
+                "total_cost_usd": stt_summary.cost_usd + edit_cost_usd,
+                "cost_complete": stt_summary.complete && edit_cost_complete,
+                "outcome": "recovered",
+            }));
         }
     }
     Ok(outcome)

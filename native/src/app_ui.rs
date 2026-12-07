@@ -10,7 +10,7 @@ use crate::{
 use anyhow::Result;
 use gtk::{glib, prelude::*};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     env,
     path::{Path, PathBuf},
     process::Command,
@@ -161,6 +161,30 @@ fn install_css() {
          .velo-arrow {
              opacity: 0.55;
              font-weight: 600;
+         }
+         .velo-dot {
+             min-width: 10px;
+             min-height: 10px;
+             border-radius: 999px;
+             margin-top: 3px;
+             margin-bottom: 3px;
+         }
+         .velo-dot-local {
+             background: #4cc980;
+         }
+         .velo-dot-hybrid {
+             background: #4da3ff;
+         }
+         .velo-dot-cloud {
+             background: #f2994a;
+         }
+         .velo-breakdown-row {
+             padding: 4px 0;
+             border-bottom: 1px solid alpha(@theme_fg_color, .06);
+         }
+         .velo-mono {
+             font-family: monospace;
+             font-size: 12px;
          }",
     );
     if let Some(display) = gtk::gdk::Display::default() {
@@ -394,6 +418,804 @@ fn build_overview_tab(sidebar_status: gtk::Label) -> OverviewTab {
         .child(&page)
         .build();
     OverviewTab {
+        widget: scroll,
+        refresh,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 2: Detailed Statistics & OpenRouter Cost Charts
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChartMode {
+    Activity,
+    Spend,
+}
+
+struct StatsTab {
+    widget: gtk::ScrolledWindow,
+    refresh: Rc<dyn Fn()>,
+}
+
+const COLOR_LOCAL: (f64, f64, f64) = (0.30, 0.79, 0.50); // #4cc980
+const COLOR_HYBRID: (f64, f64, f64) = (0.30, 0.64, 1.00); // #4da3ff
+const COLOR_CLOUD: (f64, f64, f64) = (0.95, 0.60, 0.29); // #f2994a
+
+fn cairo_rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let pi = std::f64::consts::PI;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -pi / 2.0, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, pi / 2.0);
+    cr.arc(x + r, y + h - r, r, pi / 2.0, pi);
+    cr.arc(x + r, y + r, r, pi, 1.5 * pi);
+    cr.close_path();
+}
+
+#[allow(deprecated)]
+fn widget_fg_rgb(widget: &impl IsA<gtk::Widget>) -> (f64, f64, f64) {
+    let c = widget.style_context().color();
+    (f64::from(c.red()), f64::from(c.green()), f64::from(c.blue()))
+}
+
+fn nice_ceil(max_val: f64) -> f64 {
+    if max_val <= 0.0 {
+        return 1.0;
+    }
+    let exp = max_val.log10().floor();
+    let mag = 10f64.powf(exp);
+    let norm = max_val / mag;
+    let nice = if norm <= 1.0 {
+        1.0
+    } else if norm <= 2.0 {
+        2.0
+    } else if norm <= 2.5 {
+        2.5
+    } else if norm <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    nice * mag
+}
+
+fn draw_distribution_bar(
+    area: &gtk::DrawingArea,
+    cr: &gtk::cairo::Context,
+    width: i32,
+    height: i32,
+    summary: &stats::PeriodSummary,
+) {
+    let w = f64::from(width);
+    let h = f64::from(height);
+    if w <= 2.0 || h <= 2.0 {
+        return;
+    }
+    let (fr, fg, fb) = widget_fg_rgb(area);
+    let radius = (h / 2.0).min(8.0);
+    cairo_rounded_rect(cr, 0.0, 0.0, w, h, radius);
+    cr.set_source_rgba(fr, fg, fb, 0.10);
+    let _ = cr.fill();
+
+    if summary.total_count == 0 {
+        return;
+    }
+    let total = summary.total_count as f64;
+    let segments = [
+        (summary.local_only_count, COLOR_LOCAL),
+        (summary.hybrid_count, COLOR_HYBRID),
+        (summary.cloud_stt_count, COLOR_CLOUD),
+    ];
+
+    let _ = cr.save();
+    cairo_rounded_rect(cr, 0.0, 0.0, w, h, radius);
+    cr.clip();
+
+    let mut x = 0.0;
+    for (count, (r, g, b)) in segments {
+        if count == 0 {
+            continue;
+        }
+        let seg_w = (count as f64 / total) * w;
+        cr.set_source_rgb(r, g, b);
+        cr.rectangle(x, 0.0, seg_w + 0.5, h);
+        let _ = cr.fill();
+        x += seg_w;
+    }
+    let _ = cr.restore();
+}
+
+fn chart_plot_bounds(width: f64, height: f64, mode: ChartMode) -> (f64, f64, f64, f64) {
+    let left = match mode {
+        ChartMode::Activity => 40.0,
+        ChartMode::Spend => 64.0,
+    };
+    let right = (width - 12.0).max(left + 20.0);
+    let top = 14.0;
+    let bottom = (height - 26.0).max(top + 20.0);
+    (left, top, right, bottom)
+}
+
+fn draw_daily_chart(
+    area: &gtk::DrawingArea,
+    cr: &gtk::cairo::Context,
+    width: i32,
+    height: i32,
+    summary: &stats::PeriodSummary,
+    mode: ChartMode,
+    hovered_idx: Option<usize>,
+) {
+    let w = f64::from(width);
+    let h = f64::from(height);
+    if w < 60.0 || h < 60.0 {
+        return;
+    }
+    let (fr, fg, fb) = widget_fg_rgb(area);
+    let (left, top, right, bottom) = chart_plot_bounds(w, h, mode);
+    let plot_w = right - left;
+    let plot_h = bottom - top;
+
+    cr.select_font_face(
+        "Sans",
+        gtk::cairo::FontSlant::Normal,
+        gtk::cairo::FontWeight::Normal,
+    );
+    cr.set_font_size(11.0);
+
+    let days = &summary.days;
+    let max_raw = match mode {
+        ChartMode::Activity => days.iter().map(|d| d.total_count).max().unwrap_or(0) as f64,
+        ChartMode::Spend => days
+            .iter()
+            .map(|d| d.total_cost_usd())
+            .fold(0.0_f64, f64::max),
+    };
+
+    if days.is_empty() || max_raw <= 0.0 {
+        let msg = match mode {
+            ChartMode::Activity => "Нет диктовок за выбранный период",
+            ChartMode::Spend => "В этом периоде нет зафиксированных расходов OpenRouter",
+        };
+        cr.set_source_rgba(fr, fg, fb, 0.55);
+        cr.set_font_size(13.0);
+        if let Ok(ext) = cr.text_extents(msg) {
+            cr.move_to((w - ext.width()) / 2.0, h / 2.0);
+            let _ = cr.show_text(msg);
+        }
+        return;
+    }
+
+    let y_max = match mode {
+        ChartMode::Activity => nice_ceil(max_raw.max(4.0)),
+        ChartMode::Spend => nice_ceil(max_raw),
+    };
+    let grid_steps = 4usize;
+
+    // Horizontal grid lines & Y axis labels
+    for step in 0..=grid_steps {
+        let frac = step as f64 / grid_steps as f64;
+        let y = bottom - frac * plot_h;
+        cr.set_source_rgba(fr, fg, fb, if step == 0 { 0.22 } else { 0.09 });
+        cr.set_line_width(1.0);
+        cr.move_to(left, y.round() + 0.5);
+        cr.line_to(right, y.round() + 0.5);
+        let _ = cr.stroke();
+
+        let val = y_max * frac;
+        let label = match mode {
+            ChartMode::Activity => format!("{:.0}", val.round()),
+            ChartMode::Spend => {
+                if step == 0 {
+                    "$0".to_string()
+                } else {
+                    stats::format_usd(val)
+                }
+            }
+        };
+        cr.set_source_rgba(fr, fg, fb, 0.62);
+        if let Ok(ext) = cr.text_extents(&label) {
+            cr.move_to(left - ext.width() - 8.0, y + ext.height() / 2.0);
+            let _ = cr.show_text(&label);
+        }
+    }
+
+    let n = days.len();
+    let slot_w = plot_w / n as f64;
+    let bar_w = (slot_w * 0.66).clamp(3.0, 34.0);
+
+    for (idx, bucket) in days.iter().enumerate() {
+        let cx = left + (idx as f64 + 0.5) * slot_w;
+        let bx = cx - bar_w / 2.0;
+
+        if hovered_idx == Some(idx) {
+            cr.set_source_rgba(fr, fg, fb, 0.08);
+            cairo_rounded_rect(cr, left + idx as f64 * slot_w + 1.0, top, (slot_w - 2.0).max(2.0), plot_h, 4.0);
+            let _ = cr.fill();
+        }
+
+        let alpha = if hovered_idx.is_none() || hovered_idx == Some(idx) {
+            0.95
+        } else {
+            0.55
+        };
+
+        let stacks: Vec<(f64, (f64, f64, f64))> = match mode {
+            ChartMode::Activity => vec![
+                (bucket.local_only_count as f64, COLOR_LOCAL),
+                (bucket.hybrid_count as f64, COLOR_HYBRID),
+                (bucket.cloud_stt_count as f64, COLOR_CLOUD),
+            ],
+            ChartMode::Spend => vec![
+                (bucket.stt_cost_usd, COLOR_CLOUD),
+                (bucket.edit_cost_usd, COLOR_HYBRID),
+            ],
+        };
+
+        let mut cur_y = bottom;
+        let non_zero_count = stacks.iter().filter(|(v, _)| *v > 0.0).count();
+        let mut drawn_non_zero = 0usize;
+        for (val, (r, g, b)) in stacks {
+            if val <= 0.0 {
+                continue;
+            }
+            drawn_non_zero += 1;
+            let seg_h = ((val / y_max) * plot_h).max(2.0).min(cur_y - top);
+            let seg_y = cur_y - seg_h;
+            cr.set_source_rgba(r, g, b, alpha);
+            if drawn_non_zero == non_zero_count && seg_h >= 4.0 {
+                let rad = (bar_w / 3.0).min(4.0).min(seg_h / 2.0);
+                cairo_rounded_rect(cr, bx, seg_y, bar_w, seg_h, rad);
+                let _ = cr.fill();
+                // Square off bottom edge when stacked on top of another segment
+                if drawn_non_zero > 1 {
+                    cr.rectangle(bx, cur_y - rad, bar_w, rad);
+                    let _ = cr.fill();
+                }
+            } else {
+                cr.rectangle(bx, seg_y, bar_w, seg_h);
+                let _ = cr.fill();
+            }
+            cur_y = seg_y;
+        }
+    }
+
+    // X-axis date labels (auto-spaced so labels never overlap)
+    let min_label_px = 46.0;
+    let step = ((min_label_px / slot_w).ceil() as usize).max(1);
+    cr.set_source_rgba(fr, fg, fb, 0.62);
+    for (idx, bucket) in days.iter().enumerate() {
+        let is_last = idx + 1 == n;
+        let show = idx % step == 0 || (is_last && (n - 1) % step >= step.div_ceil(2));
+        if !show {
+            continue;
+        }
+        let cx = left + (idx as f64 + 0.5) * slot_w;
+        if let Ok(ext) = cr.text_extents(&bucket.label) {
+            let lx = (cx - ext.width() / 2.0).clamp(left, right - ext.width());
+            cr.move_to(lx, bottom + 17.0);
+            let _ = cr.show_text(&bucket.label);
+        }
+    }
+}
+
+fn format_day_hover_text(bucket: &stats::DayBucket) -> String {
+    let mut parts = vec![format!(
+        "{:02}.{:02}.{}",
+        bucket.day, bucket.month, bucket.year
+    )];
+    parts.push(format!("Диктовок: {}", bucket.total_count));
+    if bucket.total_count > 0 {
+        parts.push(format!(
+            "лок. {} · STT+LLM {} · облачный STT {}",
+            bucket.local_only_count, bucket.hybrid_count, bucket.cloud_stt_count
+        ));
+    }
+    if bucket.total_cost_usd() > 0.0 {
+        parts.push(format!(
+            "OpenRouter: {} (STT {} · LLM {})",
+            stats::format_usd(bucket.total_cost_usd()),
+            stats::format_usd(bucket.stt_cost_usd),
+            stats::format_usd(bucket.edit_cost_usd),
+        ));
+    } else {
+        parts.push("OpenRouter: $0.00".to_string());
+    }
+    if bucket.audio_seconds > 0.0 {
+        parts.push(format!("аудио: {}", stats::format_duration(bucket.audio_seconds)));
+    }
+    if bucket.unknown_cost_count > 0 {
+        parts.push(format!("без цены: {}", bucket.unknown_cost_count));
+    }
+    parts.join("  ·  ")
+}
+
+fn default_hover_hint(summary: &stats::PeriodSummary) -> String {
+    if summary.total_count == 0 {
+        return "За выбранный период записей нет.".to_string();
+    }
+    let active_days = summary.days.iter().filter(|d| d.total_count > 0).count();
+    let peak = summary.days.iter().max_by_key(|d| d.total_count);
+    match peak {
+        Some(p) if p.total_count > 0 => format!(
+            "Активных дней: {active_days} · Пик: {} ({} дикт., {}) · Наведи на столбец для деталей",
+            p.label,
+            p.total_count,
+            stats::format_usd(p.total_cost_usd())
+        ),
+        _ => "Наведи курсор на столбец дня для деталей".to_string(),
+    }
+}
+
+fn make_legend_item(dot_class: &str, text: &str) -> (gtk::Box, gtk::Label) {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    dot.add_css_class("velo-dot");
+    dot.add_css_class(dot_class);
+    dot.set_valign(gtk::Align::Center);
+    let lbl = make_label(text, &["velo-stat-sub"]);
+    lbl.set_wrap(false);
+    row.append(&dot);
+    row.append(&lbl);
+    (row, lbl)
+}
+
+fn populate_breakdown_box(
+    container: &gtk::Box,
+    rows: &[stats::BreakdownRow],
+    show_tokens: bool,
+) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+    if rows.is_empty() {
+        container.append(&make_label("Нет данных", &["dim-label"]));
+        return;
+    }
+    for item in rows {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.add_css_class("velo-breakdown-row");
+        let name = make_label(&item.label, &[]);
+        name.set_hexpand(true);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        name.set_wrap(false);
+
+        let mut meta = vec![format!("{}×", item.count)];
+        if show_tokens && (item.prompt_tokens > 0 || item.completion_tokens > 0) {
+            meta.push(format!(
+                "{} ток.",
+                stats::format_tokens(item.prompt_tokens + item.completion_tokens)
+            ));
+        }
+        if item.cost_usd > 0.0 {
+            meta.push(stats::format_usd(item.cost_usd));
+        } else if item.unknown_cost_count > 0 {
+            meta.push("цена н/д".to_string());
+        } else {
+            meta.push("$0.00".to_string());
+        }
+        let right = gtk::Label::new(Some(&meta.join(" · ")));
+        right.set_xalign(1.0);
+        right.add_css_class("dim-label");
+        right.add_css_class("velo-mono");
+
+        row.append(&name);
+        row.append(&right);
+        container.append(&row);
+    }
+}
+
+fn build_stats_tab() -> StatsTab {
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 16);
+    page.set_margin_top(22);
+    page.set_margin_bottom(22);
+    page.set_margin_start(24);
+    page.set_margin_end(24);
+
+    // Header + Period selector
+    let header_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let title = make_label("Статистика и расходы", &["title-1"]);
+    title.set_hexpand(true);
+
+    let period_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    period_box.add_css_class("linked");
+    let btn_7d = gtk::ToggleButton::with_label("7 дней");
+    let btn_30d = gtk::ToggleButton::with_label("30 дней");
+    let btn_all = gtk::ToggleButton::with_label("Всё время");
+    btn_30d.set_group(Some(&btn_7d));
+    btn_all.set_group(Some(&btn_7d));
+    btn_30d.set_active(true);
+    period_box.append(&btn_7d);
+    period_box.append(&btn_30d);
+    period_box.append(&btn_all);
+
+    let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
+    refresh_btn.set_tooltip_text(Some("Перечитать статистику с диска"));
+
+    header_row.append(&title);
+    header_row.append(&period_box);
+    header_row.append(&refresh_btn);
+    page.append(&header_row);
+
+    // 2x2 KPI tiles
+    let grid = gtk::Grid::new();
+    grid.set_row_spacing(12);
+    grid.set_column_spacing(12);
+    grid.set_row_homogeneous(true);
+    grid.set_column_homogeneous(true);
+
+    let make_stat_tile = |caption: &str| -> (gtk::Box, gtk::Label, gtk::Label) {
+        let card = make_card();
+        let cap = make_label(caption, &["dim-label"]);
+        let val = make_label("—", &["velo-stat-value"]);
+        let sub = make_label("", &["velo-stat-sub"]);
+        card.append(&cap);
+        card.append(&val);
+        card.append(&sub);
+        (card, val, sub)
+    };
+
+    let (tile_cost, val_cost, sub_cost) = make_stat_tile("Потрачено в OpenRouter");
+    let (tile_local_only, val_local_only, sub_local_only) = make_stat_tile("Полностью локально");
+    let (tile_api, val_api, sub_api) = make_stat_tile("Обращения к API");
+    let (tile_volume, val_volume, sub_volume) = make_stat_tile("Диктовки и STT");
+
+    grid.attach(&tile_cost, 0, 0, 1, 1);
+    grid.attach(&tile_local_only, 1, 0, 1, 1);
+    grid.attach(&tile_api, 0, 1, 1, 1);
+    grid.attach(&tile_volume, 1, 1, 1, 1);
+    page.append(&grid);
+
+    // Local vs API Distribution Card
+    let dist_card = make_card();
+    dist_card.append(&make_label("Распределение: локально vs в API", &["heading"]));
+    let dist_bar = gtk::DrawingArea::builder()
+        .content_height(16)
+        .hexpand(true)
+        .build();
+    dist_card.append(&dist_bar);
+
+    let dist_legend = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    let (leg_loc_box, leg_loc_lbl) = make_legend_item("velo-dot-local", "Полностью локально: 0");
+    let (leg_hyb_box, leg_hyb_lbl) = make_legend_item("velo-dot-hybrid", "Локальный STT + LLM: 0");
+    let (leg_cld_box, leg_cld_lbl) = make_legend_item("velo-dot-cloud", "Облачный STT: 0");
+    dist_legend.append(&leg_loc_box);
+    dist_legend.append(&leg_hyb_box);
+    dist_legend.append(&leg_cld_box);
+    dist_card.append(&dist_legend);
+    page.append(&dist_card);
+
+    // Daily Chart Card
+    let chart_card = make_card();
+    let chart_head = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let chart_title = make_label("Динамика по дням", &["heading"]);
+    chart_title.set_hexpand(true);
+
+    let mode_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    mode_box.add_css_class("linked");
+    let mode_activity_btn = gtk::ToggleButton::with_label("Локально vs API");
+    let mode_spend_btn = gtk::ToggleButton::with_label("Расходы OpenRouter ($)");
+    mode_spend_btn.set_group(Some(&mode_activity_btn));
+    mode_activity_btn.set_active(true);
+    mode_box.append(&mode_activity_btn);
+    mode_box.append(&mode_spend_btn);
+    chart_head.append(&chart_title);
+    chart_head.append(&mode_box);
+    chart_card.append(&chart_head);
+
+    let hover_lbl = make_label("", &["velo-stat-sub"]);
+    chart_card.append(&hover_lbl);
+
+    let chart_area = gtk::DrawingArea::builder()
+        .content_height(220)
+        .hexpand(true)
+        .build();
+    chart_card.append(&chart_area);
+
+    let chart_legend = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    let (cl_a_box, cl_a_lbl) = make_legend_item("velo-dot-local", "Полностью локально");
+    let (cl_b_box, cl_b_lbl) = make_legend_item("velo-dot-hybrid", "Локальный STT + LLM");
+    let (cl_c_box, cl_c_lbl) = make_legend_item("velo-dot-cloud", "Облачный STT");
+    chart_legend.append(&cl_a_box);
+    chart_legend.append(&cl_b_box);
+    chart_legend.append(&cl_c_box);
+    chart_card.append(&chart_legend);
+    page.append(&chart_card);
+
+    // Breakdown Card (STT + Editor)
+    let breakdown_card = make_card();
+    breakdown_card.append(&make_label("Детализация по движкам и редактуре", &["heading"]));
+    let cols = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+    cols.set_homogeneous(true);
+
+    let stt_col = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    stt_col.append(&make_label("Распознавание речи (STT)", &["dim-label"]));
+    let stt_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    stt_col.append(&stt_list);
+
+    let edit_col = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    edit_col.append(&make_label("Редактура текста (LLM)", &["dim-label"]));
+    let edit_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    edit_col.append(&edit_list);
+
+    cols.append(&stt_col);
+    cols.append(&edit_col);
+    breakdown_card.append(&cols);
+
+    let footnote = make_label("", &["velo-stat-sub"]);
+    footnote.set_margin_top(6);
+    breakdown_card.append(&footnote);
+    page.append(&breakdown_card);
+
+    // Reactive state
+    let all_records: Rc<RefCell<Vec<stats::DictationRecord>>> = Rc::new(RefCell::new(Vec::new()));
+    let current_period = Rc::new(Cell::new(stats::StatsPeriod::Days30));
+    let current_mode = Rc::new(Cell::new(ChartMode::Activity));
+    let current_summary: Rc<RefCell<stats::PeriodSummary>> =
+        Rc::new(RefCell::new(stats::PeriodSummary::default()));
+    let hovered_day: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+
+    // Cairo draw callbacks
+    {
+        let sum = current_summary.clone();
+        dist_bar.set_draw_func(move |area, cr, w, h| {
+            draw_distribution_bar(area, cr, w, h, &sum.borrow());
+        });
+    }
+    {
+        let sum = current_summary.clone();
+        let mode = current_mode.clone();
+        let hov = hovered_day.clone();
+        chart_area.set_draw_func(move |area, cr, w, h| {
+            draw_daily_chart(area, cr, w, h, &sum.borrow(), mode.get(), hov.get());
+        });
+    }
+
+    // Hover motion controller for the daily chart
+    {
+        let motion = gtk::EventControllerMotion::new();
+        let sum = current_summary.clone();
+        let mode = current_mode.clone();
+        let hov = hovered_day.clone();
+        let area_ref = chart_area.clone();
+        let hover_lbl_ref = hover_lbl.clone();
+        motion.connect_motion(move |_, x, _| {
+            let s = sum.borrow();
+            if s.days.is_empty() {
+                return;
+            }
+            let w = f64::from(area_ref.width());
+            let h = f64::from(area_ref.height());
+            let (left, _, right, _) = chart_plot_bounds(w, h, mode.get());
+            let new_idx = if x >= left && x <= right {
+                let slot_w = (right - left) / s.days.len() as f64;
+                let idx = ((x - left) / slot_w).floor() as usize;
+                Some(idx.min(s.days.len() - 1))
+            } else {
+                None
+            };
+            if hov.get() != new_idx {
+                hov.set(new_idx);
+                if let Some(i) = new_idx {
+                    hover_lbl_ref.set_text(&format_day_hover_text(&s.days[i]));
+                } else {
+                    hover_lbl_ref.set_text(&default_hover_hint(&s));
+                }
+                area_ref.queue_draw();
+            }
+        });
+        let sum_leave = current_summary.clone();
+        let hov_leave = hovered_day.clone();
+        let area_leave = chart_area.clone();
+        let hover_lbl_leave = hover_lbl.clone();
+        motion.connect_leave(move |_| {
+            if hov_leave.get().is_some() {
+                hov_leave.set(None);
+                hover_lbl_leave.set_text(&default_hover_hint(&sum_leave.borrow()));
+                area_leave.queue_draw();
+            }
+        });
+        chart_area.add_controller(motion);
+    }
+
+    let update_chart_legend: Rc<dyn Fn()> = {
+        let mode = current_mode.clone();
+        let cl_a_box = cl_a_box.clone();
+        let cl_a_lbl = cl_a_lbl.clone();
+        let cl_b_lbl = cl_b_lbl.clone();
+        let cl_c_lbl = cl_c_lbl.clone();
+        Rc::new(move || match mode.get() {
+            ChartMode::Activity => {
+                cl_a_box.set_visible(true);
+                cl_a_lbl.set_text("Полностью локально");
+                cl_b_lbl.set_text("Локальный STT + LLM");
+                cl_c_lbl.set_text("Облачный STT");
+            }
+            ChartMode::Spend => {
+                cl_a_box.set_visible(false);
+                cl_b_lbl.set_text("OpenRouter LLM-редактура");
+                cl_c_lbl.set_text("OpenRouter STT");
+            }
+        })
+    };
+
+    let render_summary: Rc<dyn Fn()> = {
+        let all_records = all_records.clone();
+        let current_period = current_period.clone();
+        let current_summary = current_summary.clone();
+        let hovered_day = hovered_day.clone();
+        let val_cost = val_cost.clone();
+        let sub_cost = sub_cost.clone();
+        let val_local_only = val_local_only.clone();
+        let sub_local_only = sub_local_only.clone();
+        let val_api = val_api.clone();
+        let sub_api = sub_api.clone();
+        let val_volume = val_volume.clone();
+        let sub_volume = sub_volume.clone();
+        let leg_loc_lbl = leg_loc_lbl.clone();
+        let leg_hyb_lbl = leg_hyb_lbl.clone();
+        let leg_cld_lbl = leg_cld_lbl.clone();
+        let hover_lbl = hover_lbl.clone();
+        let dist_bar = dist_bar.clone();
+        let chart_area = chart_area.clone();
+        let stt_list = stt_list.clone();
+        let edit_list = edit_list.clone();
+        let footnote = footnote.clone();
+        let update_chart_legend = update_chart_legend.clone();
+        Rc::new(move || {
+            let now = stats::now_unix_secs();
+            let s = stats::summarize_period(&all_records.borrow(), current_period.get(), now);
+            hovered_day.set(None);
+
+            val_cost.set_text(&stats::format_usd(s.total_cost_usd));
+            let mut cost_sub = format!(
+                "STT: {} · Редактура: {}",
+                stats::format_usd(s.stt_cost_usd),
+                stats::format_usd(s.edit_cost_usd),
+            );
+            if s.unknown_cost_count > 0 {
+                cost_sub.push_str(&format!(" · {} без цены", s.unknown_cost_count));
+            }
+            sub_cost.set_text(&cost_sub);
+
+            if s.total_count > 0 {
+                val_local_only.set_text(&format!("{:.0}%", s.local_only_percent()));
+                sub_local_only.set_text(&format!(
+                    "{} из {} диктовок · 0 обращений к API",
+                    s.local_only_count, s.total_count
+                ));
+
+                val_api.set_text(&format!("{:.0}%", s.api_involved_percent()));
+                sub_api.set_text(&format!(
+                    "Облачный STT: {} · Лок. STT + LLM: {}",
+                    s.cloud_stt_count, s.hybrid_count
+                ));
+
+                val_volume.set_text(&s.total_count.to_string());
+                let mut vol_parts = vec![format!("Локальный STT: {:.0}%", s.local_stt_percent())];
+                if s.audio_entries_count > 0 {
+                    vol_parts.push(format!(
+                        "аудио: {}",
+                        stats::format_duration(s.total_audio_seconds)
+                    ));
+                }
+                if s.edit_prompt_tokens + s.edit_completion_tokens > 0 {
+                    vol_parts.push(format!(
+                        "LLM: {} ток.",
+                        stats::format_tokens(s.edit_prompt_tokens + s.edit_completion_tokens)
+                    ));
+                }
+                sub_volume.set_text(&vol_parts.join(" · "));
+
+                let tot = s.total_count as f64;
+                leg_loc_lbl.set_text(&format!(
+                    "Полностью локально: {} ({:.0}%)",
+                    s.local_only_count,
+                    s.local_only_count as f64 / tot * 100.0
+                ));
+                leg_hyb_lbl.set_text(&format!(
+                    "Локальный STT + LLM: {} ({:.0}%)",
+                    s.hybrid_count,
+                    s.hybrid_count as f64 / tot * 100.0
+                ));
+                leg_cld_lbl.set_text(&format!(
+                    "Облачный STT: {} ({:.0}%)",
+                    s.cloud_stt_count,
+                    s.cloud_stt_count as f64 / tot * 100.0
+                ));
+            } else {
+                val_local_only.set_text("—");
+                sub_local_only.set_text("Нет диктовок за период");
+                val_api.set_text("—");
+                sub_api.set_text("Нет обращений к API");
+                val_volume.set_text("0");
+                sub_volume.set_text("Продиктуй фразу, чтобы увидеть статистику");
+                leg_loc_lbl.set_text("Полностью локально: 0");
+                leg_hyb_lbl.set_text("Локальный STT + LLM: 0");
+                leg_cld_lbl.set_text("Облачный STT: 0");
+            }
+
+            hover_lbl.set_text(&default_hover_hint(&s));
+            populate_breakdown_box(&stt_list, &s.stt_breakdown, false);
+            populate_breakdown_box(&edit_list, &s.edit_breakdown, true);
+
+            let mut src_parts = Vec::new();
+            if s.native_count > 0 {
+                src_parts.push(format!("velo-native: {}", s.native_count));
+            }
+            if s.legacy_count > 0 {
+                src_parts.push(format!("архив costs.jsonl: {}", s.legacy_count));
+            }
+            let src_text = if src_parts.is_empty() {
+                "Источники: timings.jsonl + архив costs.jsonl".to_string()
+            } else {
+                format!("Источники: {}", src_parts.join(" · "))
+            };
+            footnote.set_text(&format!(
+                "{src_text}. Запросы без usage.cost (например, PlusVibe или сбои сети) отмечены отдельно."
+            ));
+
+            *current_summary.borrow_mut() = s;
+            update_chart_legend();
+            dist_bar.queue_draw();
+            chart_area.queue_draw();
+        })
+    };
+
+    let refresh: Rc<dyn Fn()> = {
+        let all_records = all_records.clone();
+        let render_summary = render_summary.clone();
+        Rc::new(move || {
+            *all_records.borrow_mut() = stats::load_all_records();
+            render_summary();
+        })
+    };
+
+    // Period toggle handlers
+    for (btn, period) in [
+        (&btn_7d, stats::StatsPeriod::Days7),
+        (&btn_30d, stats::StatsPeriod::Days30),
+        (&btn_all, stats::StatsPeriod::AllTime),
+    ] {
+        let p_cell = current_period.clone();
+        let rs = render_summary.clone();
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                p_cell.set(period);
+                rs();
+            }
+        });
+    }
+
+    // Chart mode toggle handlers
+    for (btn, mode) in [
+        (&mode_activity_btn, ChartMode::Activity),
+        (&mode_spend_btn, ChartMode::Spend),
+    ] {
+        let m_cell = current_mode.clone();
+        let ca = chart_area.clone();
+        let ucl = update_chart_legend.clone();
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                m_cell.set(mode);
+                ucl();
+                ca.queue_draw();
+            }
+        });
+    }
+
+    {
+        let r = refresh.clone();
+        refresh_btn.connect_clicked(move |_| r());
+    }
+
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .hexpand(true)
+        .child(&page)
+        .build();
+    StatsTab {
         widget: scroll,
         refresh,
     }
@@ -1413,8 +2235,9 @@ fn build_window(
     nav.append(&brand);
     nav.append(&sub);
 
-    let nav_items: [(&str, &str, &str); 4] = [
+    let nav_items: [(&str, &str, &str); 5] = [
         ("overview", "go-home-symbolic", "Обзор"),
+        ("stats", "utilities-system-monitor-symbolic", "Статистика"),
         ("history", "document-open-recent-symbolic", "История"),
         ("dictionary", "accessories-dictionary-symbolic", "Словарь"),
         ("settings", "preferences-system-symbolic", "Настройки"),
@@ -1442,7 +2265,7 @@ fn build_window(
     sidebar_status.set_margin_start(8);
     nav.append(&sidebar_status);
 
-    // Right Stack with all 4 views
+    // Right Stack with all 5 views
     let stack = gtk::Stack::new();
     stack.set_transition_type(gtk::StackTransitionType::Crossfade);
     stack.set_transition_duration(120);
@@ -1450,11 +2273,13 @@ fn build_window(
     stack.set_vexpand(true);
 
     let overview = build_overview_tab(sidebar_status.clone());
+    let stats_tab = build_stats_tab();
     let dictionary = build_dictionary_tab();
     let history = build_history_tab(&window, sessions_root.to_path_buf(), dictionary.refresh.clone());
     let settings_tab = build_settings_tab(settings_path.to_path_buf(), overview.refresh.clone());
 
     stack.add_named(&overview.widget, Some("overview"));
+    stack.add_named(&stats_tab.widget, Some("stats"));
     stack.add_named(&history.widget, Some("history"));
     stack.add_named(&dictionary.widget, Some("dictionary"));
     stack.add_named(&settings_tab.widget, Some("settings"));
@@ -1464,6 +2289,7 @@ fn build_window(
         let stack = stack.clone();
         let nav_buttons = nav_buttons_rc.clone();
         let r_over = overview.refresh.clone();
+        let r_stat = stats_tab.refresh.clone();
         let r_hist = history.refresh.clone();
         let r_dict = dictionary.refresh.clone();
         let r_sett = settings_tab.refresh.clone();
@@ -1478,6 +2304,7 @@ fn build_window(
             }
             match tab {
                 "overview" => r_over(),
+                "stats" => r_stat(),
                 "history" => r_hist(),
                 "dictionary" => r_dict(),
                 "settings" => r_sett(),
@@ -1498,6 +2325,7 @@ fn build_window(
 
     // Initial populate
     (overview.refresh)();
+    (stats_tab.refresh)();
     (dictionary.refresh)();
     (settings_tab.refresh)();
     (history.refresh)();
